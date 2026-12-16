@@ -1,10 +1,13 @@
 import base64
+import csv
 import html
+import io
 import json
 import re
 import time
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 import streamlit as st
@@ -32,6 +35,17 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_API_URL = "https://generativelanguage.googleapis.com/v1beta"
 WORKSPACE_DIR = Path(r"d:\bcs intelligent")
 INDEX_PATH = Path(__file__).parent / "knowledge_index.json"
+
+BANGLA_AND_HUMANOID_RULES = """
+BANGLA SPELLING & HUMANOID WRITING STANDARDS (STRICTLY ENFORCE):
+1. প্রমিত বাংলা বানান (Bangla Academy Standard):
+   - Always follow standard Bangla Academy spelling: বিষয়াবলি, শ্রেণি, নীতি, জাতি, কিংবদন্তি, সরকারি, বেসরকারি, বাংলাদেশি, কার্যকর, সমীচীন, নিরীক্ষণ, ভৌগোলিক, স্বায়ত্তশাসন, উৎস, ব্যাকরণ, সাহিত্য, পুঁজিবাদ, দায়বদ্ধতা, পরিপ্রেক্ষিত, বিশ্লেষণ।
+   - Be extra careful with ী vs ি, ড় vs র vs ঢ়, য় vs য, ৎ vs ত, ং vs ঙ, শ/ষ/স, and conjuncts (যুক্তবর্ণ). Never output broken/corrupted Bangla words or clumsy transliterations.
+2. মানবিক, প্রাঞ্জল ও সাবলীল লেখনী (Natural Humanoid Tone):
+   - Write like an experienced, warm, articulate Bangladeshi BCS mentor and senior columnist — NOT like a robotic AI template.
+   - AVOID robotic AI clichés such as "উপসংহারে বলা যায় যে", "পরিশেষে উল্লেখ্য যে", "অত্যন্ত গুরুত্বপূর্ণ ভূমিকা পালন করে", "বহুমুখী পদক্ষেপ গ্রহণ করা আবশ্যক", or repetitive formulaic sentence openers.
+   - Vary sentence length and rhythm; use natural Bangla/English transitions (যেমন: "বস্তুত", "অন্যদিকে", "তবে বাস্তবতা হলো", "এই প্রেক্ষাপটে", "লক্ষণীয় যে") so every explanation, editorial note, and written guide reads like thoughtful human writing.
+"""
 
 BANGLISH_TO_BENGALI = {
     "kazi": "কাজী",
@@ -83,20 +97,45 @@ BANGLISH_TO_BENGALI = {
 }
 
 
+STOPWORDS = {
+    "bcs", "বিসিএস", "written", "রিটেন", "লিখিত", "prili", "preliminary", "প্রিলি",
+    "bangla", "বাংলা", "english", "ইংরেজি", "literature", "সাহিত্য", "grammar", "ব্যাকরণ",
+    "affairs", "বিষয়াবলি", "care", "exam", "পরীক্ষা", "question", "প্রশ্ন", "mcq",
+    "pdf", "sheet", "শিট", "note", "নোট", "important", "গুরুত্বপূর্ণ", "details", "full",
+    "topic", "টপিক", "and", "the", "for", "with", "from", "into", "about", "what", "how",
+    "কোন", "কী", "কি", "এর", "ও", "এবং", "হয়", "হয়", "হলো", "করে", "থেকে", "দিয়ে",
+}
+
+JUNK_LINE_RE = re.compile(
+    r"disclaimer|engineer'?s\s*bcs|bcs\s*care|46\s*bcs\s*written|follow\s*page|whatsapp|youtube|facebook|telegram|t\.me/|http|prepared\s*by",
+    re.IGNORECASE,
+)
+
+
+def is_junk_line(line: str) -> bool:
+    if len(line.strip()) < 14:
+        return True
+    if JUNK_LINE_RE.search(line):
+        return True
+    return False
+
+
 def expand_query_terms(query: str) -> List[str]:
-    raw_words = [w.strip().lower() for w in re.split(r"[\s,.;:?!()\[\]]+", query) if len(w.strip()) >= 2]
+    raw_words = [w.strip().lower() for w in re.split(r"[\s,.;:?!()\[\]/\\-]+", query) if len(w.strip()) >= 2]
     expanded: List[str] = []
     for w in raw_words:
+        if w in STOPWORDS:
+            continue
         if w not in expanded:
             expanded.append(w)
         if w in BANGLISH_TO_BENGALI:
             bn = BANGLISH_TO_BENGALI[w]
-            if bn not in expanded:
+            if bn not in STOPWORDS and bn not in expanded:
                 expanded.append(bn)
     return expanded
 
 
-def read_local_source_text(file_label: str, max_chars: int = 24000) -> str:
+def read_local_source_text(file_label: str, max_chars: int = 45000) -> str:
     """If running locally and the source file exists on disk, read its full text."""
     candidate = Path(file_label)
     if not candidate.is_absolute():
@@ -104,7 +143,8 @@ def read_local_source_text(file_label: str, max_chars: int = 24000) -> str:
     if not candidate.exists() or not candidate.is_file():
         return ""
     try:
-        if candidate.suffix.lower() == ".pdf":
+        suf = candidate.suffix.lower()
+        if suf == ".pdf":
             import pymupdf
             doc = pymupdf.open(str(candidate))
             chunks = []
@@ -117,12 +157,15 @@ def read_local_source_text(file_label: str, max_chars: int = 24000) -> str:
                     break
             doc.close()
             return "".join(chunks)[:max_chars]
-        elif candidate.suffix.lower() in (".html", ".htm"):
+        elif suf in (".html", ".htm"):
             raw = candidate.read_text(encoding="utf-8", errors="ignore")
-            clean = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.S | re.I)
-            clean = re.sub(r"<[^>]+>", " ", clean)
-            clean = re.sub(r"\s+", " ", clean).strip()
+            parser = TextExtractor()
+            parser.feed(raw)
+            clean = html.unescape(parser.get_text())
             return f"\n--- [File: {candidate.name}] ---\n{clean[:max_chars]}"
+        elif suf in (".txt", ".md", ".csv"):
+            txt = candidate.read_text(encoding="utf-8", errors="ignore")
+            return f"\n--- [File: {candidate.name}] ---\n{txt[:max_chars]}"
     except Exception:
         return ""
     return ""
@@ -138,21 +181,40 @@ def load_knowledge_index() -> Dict[str, Any]:
         return {"total_pdfs": 0, "total_exam_hits": 0, "sheets": []}
 
 
-def search_memorized_sheets(query: str, index_data: Dict[str, Any], limit: int = 10000) -> List[Dict[str, Any]]:
-    words = expand_query_terms(query)
-    if not words:
+def search_memorized_sheets(
+    query: str,
+    index_data: Dict[str, Any],
+    extra_terms: List[str] = None,
+    limit: int = 1000,
+) -> List[Dict[str, Any]]:
+    core_words = expand_query_terms(query)
+    all_terms = list(dict.fromkeys(core_words + [t for t in (extra_terms or []) if t not in STOPWORDS and len(t) >= 2]))
+    if not all_terms:
         return []
+
+    # Primary anchor terms: words from user's query or first 3 specific expanded terms
+    anchors = core_words if core_words else all_terms[:3]
+    clean_phrase = " ".join(core_words)
     matches: List[Dict[str, Any]] = []
+
     for sh in index_data.get("sheets", []):
         fname = sh.get("file", "")
         fname_l = fname.lower()
-        fname_hits = sum(1 for w in words if w in fname_l)
+        fname_anchor_hits = sum(1 for w in anchors if w in fname_l)
+        fname_extra_hits = sum(1 for w in all_terms if w in fname_l)
+
         for hit in sh.get("exam_hits", []):
             line = hit.get("line", "")
+            if is_junk_line(line):
+                continue
             line_l = line.lower()
-            line_hits = sum(1 for w in words if w in line_l)
-            if line_hits > 0 or fname_hits >= 2:
-                score = line_hits * 3 + fname_hits * 4 + len(hit.get("tags", []))
+            anchor_hits = sum(1 for w in anchors if w in line_l)
+            extra_hits = sum(1 for w in all_terms if w in line_l)
+            phrase_bonus = 20 if (clean_phrase and len(clean_phrase) >= 4 and clean_phrase in line_l) else 0
+
+            # Require either: exact anchor/phrase in line, OR file itself is about the topic + line has >=1 term
+            if anchor_hits > 0 or phrase_bonus > 0 or (fname_anchor_hits > 0 and extra_hits > 0) or extra_hits >= 2:
+                score = phrase_bonus + anchor_hits * 10 + extra_hits * 3 + fname_anchor_hits * 8 + fname_extra_hits * 2 + len(hit.get("tags", []))
                 matches.append({
                     "score": score,
                     "file": fname,
@@ -160,11 +222,17 @@ def search_memorized_sheets(query: str, index_data: Dict[str, Any], limit: int =
                     "tags": hit.get("tags", []),
                     "line": line,
                 })
+
         for kl in sh.get("key_lines", []):
+            if is_junk_line(kl):
+                continue
             kl_l = kl.lower()
-            kl_hits = sum(1 for w in words if w in kl_l)
-            if kl_hits > 0 or fname_hits >= 2:
-                score = kl_hits * 2 + fname_hits * 3
+            anchor_hits = sum(1 for w in anchors if w in kl_l)
+            extra_hits = sum(1 for w in all_terms if w in kl_l)
+            phrase_bonus = 20 if (clean_phrase and len(clean_phrase) >= 4 and clean_phrase in kl_l) else 0
+
+            if anchor_hits > 0 or phrase_bonus > 0 or (fname_anchor_hits > 0 and extra_hits > 0) or extra_hits >= 2:
+                score = phrase_bonus + anchor_hits * 9 + extra_hits * 2 + fname_anchor_hits * 7
                 matches.append({
                     "score": score,
                     "file": fname,
@@ -172,13 +240,15 @@ def search_memorized_sheets(query: str, index_data: Dict[str, Any], limit: int =
                     "tags": [],
                     "line": kl,
                 })
+
     matches.sort(key=lambda x: x["score"], reverse=True)
     seen = set()
     unique: List[Dict[str, Any]] = []
     for m in matches:
-        key = (m["file"], m["line"])
-        if key not in seen:
-            seen.add(key)
+        # Deduplicate by normalized line content (not filename) so duplicate lines across PDFs don't repeat
+        norm_line = re.sub(r"^\[p\.\d+\]\s*", "", m["line"]).strip().lower()
+        if norm_line not in seen:
+            seen.add(norm_line)
             unique.append(m)
         if len(unique) >= limit:
             break
@@ -200,6 +270,12 @@ def init_state() -> None:
         "global_instruction": "",
         "gist_id": get_secret("GITHUB_GIST_ID"),
         "translation_result": None,
+        "extractor_text": "",
+        "extractor_pages": [],
+        "extractor_source_label": "",
+        "extractor_names_regex": None,
+        "extractor_names_ai": None,
+        "url_fetched_text": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -312,15 +388,28 @@ def call_gemini_json(
     if not resp.ok:
         err_msg = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
         raise RuntimeError(err_msg)
+    cand = data.get("candidates", [{}])[0]
     text = (
-        data.get("candidates", [{}])[0]
-        .get("content", {})
+        cand.get("content", {})
         .get("parts", [{}])[0]
         .get("text", "")
     )
     if not text:
-        raise RuntimeError("Gemini কোনো উত্তর দেয়নি।")
-    return json.loads(text)
+        reason = cand.get("finishReason", "UNKNOWN")
+        raise RuntimeError(f"Gemini কোনো উত্তর দেয়নি (Reason: {reason})।")
+
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if m:
+            candidate_json = re.sub(r",\s*([}\]])", r"\1", m.group(0))
+            return json.loads(candidate_json)
+        raise RuntimeError("Gemini থেকে পাওয়া JSON ফরম্যাট সঠিক ছিল না। আবার চেষ্টা করুন।")
 
 
 def get_schema_text() -> str:
@@ -371,23 +460,326 @@ def get_schema_text() -> str:
 }}"""
 
 
-def fetch_url_text(url: str, max_chars: int = 20000) -> str:
-    """Fetch a webpage/news article URL and extract clean readable text."""
+class TextExtractor(HTMLParser):
+    """Extract clean readable text from HTML, preferring <article>/<main> when substantial."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip = 0
+        self._in_article = 0
+        self.chunks: List[str] = []
+        self.article_chunks: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg", "iframe", "nav", "footer", "aside", "form", "button"):
+            self._skip += 1
+        elif t in ("article", "main"):
+            self._in_article += 1
+            self.article_chunks.append("\n")
+        elif t in ("p", "div", "li", "tr", "br", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "blockquote", "section"):
+            self.chunks.append("\n")
+            if self._in_article > 0:
+                self.article_chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg", "iframe", "nav", "footer", "aside", "form", "button") and self._skip > 0:
+            self._skip -= 1
+        elif t in ("article", "main") and self._in_article > 0:
+            self._in_article -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip == 0 and data.strip():
+            self.chunks.append(data)
+            if self._in_article > 0:
+                self.article_chunks.append(data)
+
+    def get_text(self) -> str:
+        art = re.sub(r"[ \t]+", " ", "".join(self.article_chunks)).strip()
+        art = re.sub(r"\n{3,}", "\n\n", art)
+        if len(art) >= 350:
+            return art
+        full = re.sub(r"[ \t]+", " ", "".join(self.chunks)).strip()
+        return re.sub(r"\n{3,}", "\n\n", full)
+
+
+def _extract_json_ld_article(raw_html: str) -> str:
+    """Extract headline, description, and articleBody from JSON-LD scripts if present."""
+    blocks = re.findall(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        raw_html,
+        flags=re.S | re.I,
+    )
+    collected: List[str] = []
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k in ("headline", "alternativeHeadline", "description", "articleBody"):
+                val = obj.get(k)
+                if isinstance(val, str) and val.strip():
+                    collected.append(html.unescape(val.strip()))
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+
+    for b in blocks:
+        try:
+            _walk(json.loads(b.strip()))
+        except Exception:
+            continue
+    return "\n\n".join(dict.fromkeys(collected))
+
+
+def fetch_url_text(url: str, max_chars: int = 35000) -> str:
+    """Fetch a webpage/news article URL and extract clean readable text (with Bangla UTF-8 & reader fallback)."""
     url = url.strip()
     if not url:
         return ""
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
+
     session = get_http_session()
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://www.google.com/",
     }
-    resp = session.get(url, headers=headers, timeout=20)
-    resp.raise_for_status()
-    parser = TextExtractor()
-    parser.feed(resp.text)
-    text = re.sub(r"\s+", " ", "".join(parser.chunks)).strip()
+
+    text = ""
+    direct_err: Optional[Exception] = None
+    try:
+        resp = session.get(url, headers=headers, timeout=20, allow_redirects=True)
+        resp.raise_for_status()
+        if not resp.encoding or resp.encoding.lower() in ("iso-8859-1", "latin-1", "latin1"):
+            resp.encoding = resp.apparent_encoding or "utf-8"
+        raw_html = resp.text
+
+        # Extract title + meta description
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.S | re.I)
+        title_txt = html.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else ""
+
+        parser = TextExtractor()
+        parser.feed(raw_html)
+        body_txt = html.unescape(parser.get_text())
+        ld_txt = _extract_json_ld_article(raw_html)
+
+        best_body = ld_txt if len(ld_txt) > len(body_txt) else body_txt
+        if title_txt and title_txt not in best_body[:300]:
+            text = f"{title_txt}\n\n{best_body}".strip()
+        else:
+            text = best_body.strip()
+    except Exception as exc:
+        direct_err = exc
+
+    # Fallback to Jina Reader for JS-rendered or bot-protected news portals (e.g. Prothom Alo, Daily Star)
+    if len(text) < 250:
+        try:
+            jina_url = f"https://r.jina.ai/{url}"
+            j_resp = session.get(
+                jina_url,
+                headers={"User-Agent": headers["User-Agent"], "Accept": "text/plain"},
+                timeout=25,
+            )
+            if j_resp.ok and len(j_resp.text.strip()) > len(text):
+                text = j_resp.text.strip()
+        except Exception:
+            pass
+
+    if not text:
+        raise RuntimeError(f"URL থেকে নিউজ পড়া যায়নি ({direct_err or 'Empty content'})। আর্টিকেলটি কপি করে টেক্সট বক্সে পেস্ট করুন।")
+
     return text[:max_chars]
+
+
+def extract_uploaded_file_pages(uploaded_file: Any) -> Tuple[List[Tuple[int, str]], bool]:
+    """Extract text page-by-page from an uploaded PDF, TXT, MD, HTML, CSV, or JSON file.
+    Returns (pages_list, is_scanned_or_binary).
+    """
+    if uploaded_file is None:
+        return [], False
+    name = (getattr(uploaded_file, "name", "") or "").lower()
+    raw_bytes = uploaded_file.getvalue()
+
+    if name.endswith(".pdf"):
+        try:
+            import pymupdf
+            doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+            pages: List[Tuple[int, str]] = []
+            total_chars = 0
+            for idx, page in enumerate(doc, start=1):
+                txt = (page.get_text("text") or "").strip()
+                pages.append((idx, txt))
+                total_chars += len(txt)
+            doc.close()
+            is_scanned = total_chars < 80
+            return pages, is_scanned
+        except Exception:
+            return [], True
+
+    if name.endswith((".html", ".htm")):
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        parser = TextExtractor()
+        parser.feed(raw)
+        clean = html.unescape(parser.get_text())
+        return [(1, clean)], False
+
+    if name.endswith((".txt", ".md", ".csv", ".json")):
+        txt = raw_bytes.decode("utf-8", errors="replace").strip()
+        # Split long plain text into ~3500-char logical pages
+        pages = []
+        chunk_size = 3500
+        for i in range(0, max(1, len(txt)), chunk_size):
+            pages.append((len(pages) + 1, txt[i : i + chunk_size]))
+        return pages, False
+
+    # Images (png, jpg, jpeg, webp) -> binary for Gemini Vision
+    return [], True
+
+
+def list_workspace_files(max_files: int = 500) -> List[str]:
+    """List local study files in WORKSPACE_DIR if running locally."""
+    if not WORKSPACE_DIR.exists():
+        return []
+    excluded = {"bcs-streamlit-app", "study-sheet-app", ".git", "__pycache__", "node_modules"}
+    exts = {".pdf", ".html", ".htm", ".txt", ".md"}
+    found: List[str] = []
+    for p in WORKSPACE_DIR.rglob("*"):
+        if any(part in excluded for part in p.parts):
+            continue
+        if p.is_file() and p.suffix.lower() in exts:
+            try:
+                found.append(str(p.relative_to(WORKSPACE_DIR)))
+            except Exception:
+                found.append(str(p))
+            if len(found) >= max_files:
+                break
+    return sorted(found)
+
+
+def read_local_file_pages(file_label: str, max_pages: int = 60) -> List[Tuple[int, str]]:
+    """Read a local workspace file page-by-page."""
+    candidate = Path(file_label)
+    if not candidate.is_absolute():
+        candidate = WORKSPACE_DIR / file_label
+    if not candidate.exists() or not candidate.is_file():
+        return []
+    try:
+        if candidate.suffix.lower() == ".pdf":
+            import pymupdf
+            doc = pymupdf.open(str(candidate))
+            pages: List[Tuple[int, str]] = []
+            for idx, page in enumerate(doc, start=1):
+                if idx > max_pages:
+                    break
+                pages.append((idx, (page.get_text("text") or "").strip()))
+            doc.close()
+            return pages
+        elif candidate.suffix.lower() in (".html", ".htm"):
+            raw = candidate.read_text(encoding="utf-8", errors="ignore")
+            parser = TextExtractor()
+            parser.feed(raw)
+            return [(1, html.unescape(parser.get_text()))]
+        elif candidate.suffix.lower() in (".txt", ".md"):
+            txt = candidate.read_text(encoding="utf-8", errors="ignore")
+            return [(i // 3500 + 1, txt[i : i + 3500]) for i in range(0, max(1, len(txt)), 3500)]
+    except Exception:
+        return []
+    return []
+
+
+def extract_names_regex(text: str) -> Dict[str, List[str]]:
+    """Fast local Name & Entity Extractor (no API required) for Bangla & English texts."""
+    if not text.strip():
+        return {"english_names": [], "bangla_titles_entities": [], "quoted_titles": [], "dates_and_laws": []}
+
+    en_ignore = {
+        "The", "This", "That", "These", "Those", "There", "Here", "When", "Where", "Which", "While",
+        "After", "Before", "During", "Under", "Between", "Among", "However", "Moreover", "Therefore",
+        "Additionally", "Furthermore", "Although", "Because", "Since", "Page", "File", "Chapter",
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
+    }
+    en_raw = re.findall(r"\b([A-Z][a-z]{1,20}(?:\s+(?:of|the|and|de|al|bin|ul|in|on)?\s*[A-Z][a-z]{1,20}){1,4})\b", text)
+    en_single_acr = re.findall(r"\b([A-Z]{2,8})\b", text)
+    en_names = []
+    for item in en_raw + en_single_acr:
+        clean = re.sub(r"\s+", " ", item).strip()
+        first_word = clean.split()[0]
+        if first_word in en_ignore and len(clean.split()) <= 2:
+            continue
+        if clean not in en_names:
+            en_names.append(clean)
+
+    bn_markers = (
+        r"(?:ড\.|অধ্যাপক|কবি|সাহিত্যিক|উপন্যাসিক|নাট্যকার|বেগম|মাইকেল|কাজী|রবীন্দ্রনাথ|বঙ্গবন্ধু|শেখ|"
+        r"সৈয়দ|আবুল|আবদুল|আব্দুল|মোহাম্মদ|মুহাম্মদ|হুমায়ূন|শরৎচন্দ্র|বঙ্কিমচন্দ্র|জীবনানন্দ|জসীমউদ্দীন|"
+        r"প্রধানমন্ত্রী|রাষ্ট্রপতি|বিচারপতি|শহীদ|বীরশ্রেষ্ঠ)"
+    )
+    bn_person_re = re.findall(rf"({bn_markers}\s+[\u0980-\u09FF]+(?:\s+[\u0980-\u09FF]+){{0,2}})", text)
+    bn_org_re = re.findall(
+        r"([\u0980-\u09FF]+(?:\s+[\u0980-\u09FF]+){0,3}\s+(?:সংস্থা|কমিশন|মন্ত্রণালয়|বিশ্ববিদ্যালয়|ব্যাংক|চুক্তি|আন্দোলন|পরিষদ|সমিতি|পত্রিকা|সভার))",
+        text,
+    )
+    bn_entities = list(dict.fromkeys(re.sub(r"\s+", " ", x).strip() for x in (bn_person_re + bn_org_re)))
+
+    quoted = re.findall(r"[‘“\"«']([^’”\"»'\n]{2,60})[’”\"»']", text)
+    quoted_clean = list(dict.fromkeys(q.strip() for q in quoted if len(q.strip()) >= 2))
+
+    dates_laws = re.findall(
+        r"(?:\b(?:1[5-9]\d{2}|20[0-2]\d)\b|[১-২][০-৯]{3}|(?:অনুচ্ছেদ|ধারা|তফসিল)\s*[০-৯0-9]+(?:\([ক-ঙa-z0-9]+\))?|(?:[1-5][0-9](?:st|nd|rd|th)|[১-৫][০-৯]তম)\s*(?:বিসিএস|BCS)?)",
+        text,
+        flags=re.I,
+    )
+    dates_clean = list(dict.fromkeys(d.strip() for d in dates_laws if d.strip()))
+
+    return {
+        "english_names": en_names[:120],
+        "bangla_titles_entities": bn_entities[:120],
+        "quoted_titles": quoted_clean[:100],
+        "dates_and_laws": dates_clean[:100],
+    }
+
+
+def extract_names_with_gemini(
+    api_key: str,
+    api_url: str,
+    model: str,
+    text: str,
+    uploaded_file: Any = None,
+) -> Dict[str, Any]:
+    """Deep AI Name & Entity Extractor using Gemini, returning categorized names with Bangla context."""
+    sys = f"""You are an expert BCS Name & Entity Extractor.
+Extract EVERY SINGLE proper name, person, author, character, book/work, newspaper, organization, place, treaty, law/constitutional article, award, and important date/year from the provided content.
+Do NOT skip any name even if mentioned briefly.
+
+{BANGLA_AND_HUMANOID_RULES}
+
+Return ONLY valid JSON:
+{{
+  "summaryTitle": "Short topic title",
+  "persons": [{{"name": "Full Name", "role": "Who they are / key BCS fact in clean Bangla/English"}}],
+  "works": [{{"title": "Book / Poem / Newspaper / Work", "meta": "Author / Year / Type"}}],
+  "organizations": [{{"name": "Org / Institution / Alliance", "detail": "Full form / HQ / Key role"}}],
+  "places": [{{"name": "Place / Country / River / Region", "detail": "Why mentioned"}}],
+  "lawsAndTreaties": [{{"name": "Law / Article / Treaty / Award", "detail": "Year / Key provision"}}],
+  "datesAndEvents": [{{"date": "Year or Date", "event": "What happened"}}]
+}}"""
+    parts: List[Dict[str, Any]] = [{"text": f"Extract all names and entities from this content:\n\n{text[:45000] or 'See attached file.'}"}]
+    if uploaded_file is not None:
+        raw_bytes = uploaded_file.getvalue()
+        b64 = base64.b64encode(raw_bytes).decode("utf-8")
+        mime = uploaded_file.type or "application/octet-stream"
+        parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+    return call_gemini_json(api_key, api_url, model, sys, parts)
 
 
 def test_gemini_connection(api_key: str, api_url: str, model: str) -> Tuple[bool, str]:
@@ -412,21 +804,220 @@ def test_gemini_connection(api_key: str, api_url: str, model: str) -> Tuple[bool
         return False, f"Connection Error: {exc}"
 
 
-def expand_query_with_gemini(api_key: str, api_url: str, model: str, user_query: str) -> str:
-    """Expand any English/Banglish/Bengali topic into bilingual BCS search keywords."""
+def expand_query_with_gemini(api_key: str, api_url: str, model: str, user_query: str) -> List[str]:
+    """Expand any English/Banglish/Bengali topic into 5-10 STRICTLY SPECIFIC bilingual keywords."""
     if not api_key or not user_query.strip():
-        return user_query
+        return []
     try:
         sys = (
-            "Extract 12-18 search keywords for this BCS study query in BOTH Bengali script and English "
-            "(including Bengali transliteration, synonyms, key authors, and related terms). "
+            "Given this BCS study topic, return 5-10 HIGHLY SPECIFIC search keywords (exact Bengali/English spellings, "
+            "correct spelling if misspelled, and 2-3 most famous works/aliases). "
+            "NEVER include generic words like 'BCS', 'Bangla', 'Literature', 'Written', 'Prili', 'Exam', 'Bangladesh'. "
             'Return ONLY JSON: {"keywords": ["..."]}'
         )
-        res = call_gemini_json(api_key, api_url, model, sys, [{"text": user_query[:600]}])
+        res = call_gemini_json(api_key, api_url, model, sys, [{"text": user_query[:400]}])
         kws = res.get("keywords") or []
-        return user_query + " " + " ".join(str(k) for k in kws)
+        return [str(k).strip().lower() for k in kws if str(k).strip() and str(k).strip().lower() not in STOPWORDS]
     except Exception:
-        return user_query
+        return []
+
+
+def split_text_into_chunks(text: str, chunk_chars: int = 7500, max_chunks: int = 12) -> List[str]:
+    """Split long research/PDF text along page or paragraph boundaries without cutting sentences."""
+    text = text.strip()
+    if len(text) <= chunk_chars:
+        return [text] if text else []
+
+    # Prefer splitting by page markers if present
+    page_blocks = re.split(r"(?=\n---\s*\[(?:File:|Page ))", text)
+    chunks: List[str] = []
+    cur = ""
+    for blk in page_blocks:
+        if len(cur) + len(blk) <= chunk_chars:
+            cur += blk
+        else:
+            if cur.strip():
+                chunks.append(cur.strip())
+            if len(blk) > chunk_chars:
+                # Sub-split oversized single block by paragraphs
+                paras = blk.split("\n\n")
+                sub = ""
+                for p in paras:
+                    if len(sub) + len(p) + 2 <= chunk_chars:
+                        sub = f"{sub}\n\n{p}" if sub else p
+                    else:
+                        if sub.strip():
+                            chunks.append(sub.strip())
+                        sub = p[:chunk_chars]
+                cur = sub
+            else:
+                cur = blk
+        if len(chunks) >= max_chunks:
+            break
+    if cur.strip() and len(chunks) < max_chunks:
+        chunks.append(cur.strip())
+    return chunks[:max_chunks]
+
+
+def merge_study_sheets(
+    sheets: List[Dict[str, Any]],
+    fallback_subject: str,
+    fallback_topic: str,
+) -> Dict[str, Any]:
+    """Merge multiple chunked study sheets into one exhaustive, deduplicated sheet."""
+    if not sheets:
+        return {}
+    if len(sheets) == 1:
+        return sheets[0]
+
+    first = sheets[0]
+    merged: Dict[str, Any] = {
+        "subject": first.get("subject") or fallback_subject,
+        "topic": first.get("topic") or fallback_topic,
+        "title": first.get("title") or fallback_topic or "Study Sheet",
+        "banner": first.get("banner") or "",
+        "importantLines": [],
+        "newsPrep": {
+            "background": "",
+            "coreIssue": "",
+            "keyTerms": [],
+            "dataAndPolicy": [],
+            "editorialVocab": [],
+        },
+        "oneliners": [],
+        "entities": [],
+        "cards": [],
+        "englishFocus": {"grammarRules": [], "vocabulary": []},
+        "writtenGuide": {
+            "backgroundHistory": "",
+            "hook": "",
+            "bodyPoints": [],
+            "conclusion": "",
+        },
+        "problemAnalysis": {
+            "rootCauses": [],
+            "theoryAndLogic": [],
+            "solutionPoints": [],
+            "challenges": [],
+        },
+        "autoMcqs": [],
+        "funBreakdown": "",
+    }
+
+    seen_imp = set()
+    seen_one = set()
+    seen_mcq = set()
+    seen_vocab = set()
+    seen_rules = set()
+    entity_map: Dict[str, Dict[str, Any]] = {}
+    card_map: Dict[str, Dict[str, Any]] = {}
+    fun_parts: List[str] = []
+
+    for s in sheets:
+        for il in s.get("importantLines") or []:
+            line_txt = str(il.get("line", "")).strip()
+            k = line_txt.lower()
+            if line_txt and k not in seen_imp:
+                seen_imp.add(k)
+                merged["importantLines"].append(il)
+
+        for ol in s.get("oneliners") or []:
+            q_txt = str(ol.get("q", "")).strip()
+            a_txt = str(ol.get("a", "")).strip()
+            k = f"{q_txt.lower()}||{a_txt.lower()}"
+            if (q_txt or a_txt) and k not in seen_one:
+                seen_one.add(k)
+                merged["oneliners"].append(ol)
+
+        for ent in s.get("entities") or []:
+            ename = str(ent.get("name", "")).strip()
+            ekey = ename.lower()
+            if not ename:
+                continue
+            if ekey not in entity_map:
+                entity_map[ekey] = {
+                    "name": ename,
+                    "tag": ent.get("tag", ""),
+                    "facts": list(ent.get("facts") or []),
+                    "categories": list(ent.get("categories") or []),
+                }
+            else:
+                existing = entity_map[ekey]
+                for f in ent.get("facts") or []:
+                    if f not in existing["facts"]:
+                        existing["facts"].append(f)
+                existing["categories"].extend(ent.get("categories") or [])
+
+        for c in s.get("cards") or []:
+            hdr = str(c.get("header", "")).strip()
+            ckey = hdr.lower() or f"__card_{len(card_map)}"
+            if ckey not in card_map:
+                card_map[ckey] = {
+                    "header": hdr,
+                    "bullets": list(c.get("bullets") or []),
+                    "miniTable": c.get("miniTable") or {},
+                }
+            else:
+                card_map[ckey]["bullets"].extend(c.get("bullets") or [])
+                mt = c.get("miniTable") or {}
+                if mt.get("rows"):
+                    if not card_map[ckey]["miniTable"].get("headers"):
+                        card_map[ckey]["miniTable"] = mt
+                    else:
+                        card_map[ckey]["miniTable"].setdefault("rows", []).extend(mt["rows"])
+
+        ef = s.get("englishFocus") or {}
+        for gr in ef.get("grammarRules") or []:
+            rk = str(gr.get("rule", "")).strip().lower()
+            if rk and rk not in seen_rules:
+                seen_rules.add(rk)
+                merged["englishFocus"]["grammarRules"].append(gr)
+        for vc in ef.get("vocabulary") or []:
+            vk = str(vc.get("word", "")).strip().lower()
+            if vk and vk not in seen_vocab:
+                seen_vocab.add(vk)
+                merged["englishFocus"]["vocabulary"].append(vc)
+
+        np_d = s.get("newsPrep") or {}
+        if np_d.get("background") and not merged["newsPrep"]["background"]:
+            merged["newsPrep"]["background"] = np_d["background"]
+        if np_d.get("coreIssue") and not merged["newsPrep"]["coreIssue"]:
+            merged["newsPrep"]["coreIssue"] = np_d["coreIssue"]
+        merged["newsPrep"]["keyTerms"].extend(np_d.get("keyTerms") or [])
+        for dp in np_d.get("dataAndPolicy") or []:
+            if dp not in merged["newsPrep"]["dataAndPolicy"]:
+                merged["newsPrep"]["dataAndPolicy"].append(dp)
+        merged["newsPrep"]["editorialVocab"].extend(np_d.get("editorialVocab") or [])
+
+        wg = s.get("writtenGuide") or {}
+        if wg.get("backgroundHistory") and not merged["writtenGuide"]["backgroundHistory"]:
+            merged["writtenGuide"]["backgroundHistory"] = wg["backgroundHistory"]
+        if wg.get("hook") and not merged["writtenGuide"]["hook"]:
+            merged["writtenGuide"]["hook"] = wg["hook"]
+        merged["writtenGuide"]["bodyPoints"].extend(wg.get("bodyPoints") or [])
+        if wg.get("conclusion"):
+            merged["writtenGuide"]["conclusion"] = wg["conclusion"]
+
+        pa = s.get("problemAnalysis") or {}
+        merged["problemAnalysis"]["rootCauses"].extend(pa.get("rootCauses") or [])
+        merged["problemAnalysis"]["theoryAndLogic"].extend(pa.get("theoryAndLogic") or [])
+        merged["problemAnalysis"]["solutionPoints"].extend(pa.get("solutionPoints") or [])
+        merged["problemAnalysis"]["challenges"].extend(pa.get("challenges") or [])
+
+        for m in s.get("autoMcqs") or []:
+            mq = str(m.get("q", "")).strip().lower()
+            if mq and mq not in seen_mcq:
+                seen_mcq.add(mq)
+                merged["autoMcqs"].append(m)
+
+        fb = str(s.get("funBreakdown") or "").strip()
+        if fb and fb not in fun_parts:
+            fun_parts.append(fb)
+
+    merged["entities"] = list(entity_map.values())
+    merged["cards"] = list(card_map.values())
+    merged["funBreakdown"] = "\n\n".join(fun_parts[:3])
+    return merged
 
 
 def generate_study_sheet(
@@ -442,26 +1033,45 @@ def generate_study_sheet(
     raw_text: str,
     uploaded_file: Any,
     mem_matches: List[Dict[str, Any]],
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
+    is_deep = detail_level.startswith("Deep")
     mem_context = ""
     if mem_matches:
         mem_lines = [
             f"- [{m['file']} | p.{m['page']} | Exam: {', '.join(m['tags']) or 'Sheet Fact'}] {m['line']}"
-            for m in mem_matches[:150]
+            for m in mem_matches[:200]
         ]
-        # Read full text of top 4 matching local files if available on disk
         top_files = []
         for m in mem_matches:
             if m["file"] not in top_files:
                 top_files.append(m["file"])
-            if len(top_files) >= 4:
+            if len(top_files) >= (5 if is_deep else 3):
                 break
-        full_file_texts = "".join(read_local_source_text(f, max_chars=15000) for f in top_files)
+        per_file_chars = 45000 if is_deep else 12000
+        full_file_texts = "".join(read_local_source_text(f, max_chars=per_file_chars) for f in top_files)
         mem_context = (
             "\nMEMORIZED USER SHEETS & PAST EXAM MATCHES (Include ALL of these facts & exam tags!):\n"
             + "\n".join(mem_lines)
             + (f"\n\nFULL SOURCE FILE CONTENT FROM USER'S DISK:\n{full_file_texts}" if full_file_texts else "")
         )
+
+    # Extract text from uploaded PDF/TXT/HTML/MD directly so 10-page files are NEVER compressed into 2 pages
+    extracted_upload_text = ""
+    attach_binary_file = False
+    if uploaded_file is not None:
+        pages, is_scanned = extract_uploaded_file_pages(uploaded_file)
+        if not is_scanned and pages:
+            fname = getattr(uploaded_file, "name", "uploaded_file")
+            extracted_upload_text = "\n".join(
+                f"\n--- [File: {fname} | Page {p_num}] ---\n{p_txt}"
+                for p_num, p_txt in pages
+                if p_txt.strip()
+            )
+        else:
+            attach_binary_file = True
+
+    combined_source = "\n\n".join(x for x in [raw_text.strip(), extracted_upload_text.strip(), mem_context.strip()] if x)
 
     is_written_mode = mode in ("written", "newspaper_prep", "problem_solve") or any(
         w in (raw_text + " " + custom_instruction + " " + topic_hint).lower()
@@ -474,44 +1084,80 @@ def generate_study_sheet(
         else '4. PRILI-ONLY MODE (NO HOOK/CONCLUSION): This is a Preliminary (Prili) sheet, NOT a Written essay. Leave "writtenGuide" COMPLETELY EMPTY ({}) — DO NOT generate hook, bodyPoints, or conclusion!'
     )
 
-    system_instruction = f"""You are an expert BCS (Bangladesh Civil Service) mentor & study-sheet designer who makes studying effortless, lively, fast, and deeply detail-oriented.
+    def _build_sys(chunk_idx: int = 1, total_chunks: int = 1) -> str:
+        chunk_note = (
+            f"\nCHUNK PROCESSING ({chunk_idx}/{total_chunks}): You are extracting Part {chunk_idx} of {total_chunks} from a large multi-page sheet/research. "
+            "Extract EVERY SINGLE fact, date, name, table, quote, example, and exam question from THIS part. "
+            "DO NOT summarize 10 pages into 2 pages! Every detail in this part MUST be preserved."
+            if total_chunks > 1
+            else ""
+        )
+        return f"""You are an expert BCS (Bangladesh Civil Service) mentor & study-sheet designer who makes studying effortless, lively, thorough, and deeply detail-oriented.
 
 USER PREFERENCES (HIGHEST PRIORITY — FOLLOW STRICTLY):
 - Detail Level: {detail_level}
 - Language Preference: {lang_pref}
 - Custom User Instructions: {custom_instruction or "None"}
-{mem_context}
+{chunk_note}
+
+{BANGLA_AND_HUMANOID_RULES}
 
 CORE RULES:
-1. EXHAUSTIVE PRILI DETAILS (CRITICAL): Never compress a rich topic or 5-page sheet into 20-25 lines! Extract EVERY SINGLE fact, date, work, poem, novel, essay, magazine, title/epithet, quote, character, and past exam question (aim for 50-150+ items across oneliners, entities, and cards).
-2. IMPORTANT LINES & EXAM INDICATION: Always extract 8-15 highest-yield, must-know lines in "importantLines" with exam tags (e.g. "44th", "৩৬তম", "PSC").
+1. EXHAUSTIVE DETAILS (CRITICAL): Never compress a rich topic or multi-page research sheet into a tiny 2-page summary! Extract EVERY SINGLE fact, date, work, poem, novel, essay, magazine, title/epithet, quote, character, table, and past exam question.
+2. IMPORTANT LINES & EXAM INDICATION: Always extract high-yield, must-know lines in "importantLines" with exam tags (e.g. "44th", "৩৬তম", "PSC").
 3. NEWSPAPER PRE-READ & WRITING PREP: Whenever the user gives a newspaper article/news OR mode is "newspaper_prep", populate "newsPrep" (background, coreIssue, keyTerms, dataAndPolicy, editorialVocab).
 {written_rule}
 5. ENGLISH FOCUS: Whenever the content is English or mode is "english_focus", populate "englishFocus" with "grammarRules" and "vocabulary".
-6. COMPLETE PRILI + MCQ: Always include 5-10 high-yield BCS Preliminary MCQs in "autoMcqs".
-7. LIVELY & JOYFUL LEARNING: Include "funBreakdown" with an easy, lively explanation, analogy, or memory hook.
+6. COMPLETE PRILI + MCQ: Always include 5-10 high-yield BCS Preliminary MCQs in "autoMcqs" (per chunk if multi-chunk, 3-5 per chunk).
+7. LIVELY & HUMANOID LEARNING: Include "funBreakdown" with an easy, warm, natural explanation or memory hook.
 8. CLASSIFICATION: If subject_hint != "auto", prefer "{subject_hint}".
 
 {get_schema_text()}"""
 
-    parts: List[Dict[str, Any]] = [
+    # Multi-pass chunked extraction for Deep & Detailed long sources (> 8,500 chars)
+    chunks = split_text_into_chunks(combined_source, chunk_chars=7500, max_chunks=16) if (is_deep and len(combined_source) > 8500 and not attach_binary_file) else [combined_source]
+
+    if len(chunks) > 1:
+        chunk_results: List[Dict[str, Any]] = []
+        total_c = len(chunks)
+        for idx, ch in enumerate(chunks, start=1):
+            if progress_cb:
+                progress_cb(idx, total_c, f"অংশ {idx}/{total_c} থেকে সব তথ্য বিস্তারিতভাবে নেওয়া হচ্ছে...")
+            parts: List[Dict[str, Any]] = [
+                {
+                    "text": (
+                        f"Mode: {mode}\n"
+                        f"Subject Hint: {subject_hint}\n"
+                        f"Topic Hint: {topic_hint or 'Auto'}\n"
+                        f"Part: {idx} of {total_c}\n\n"
+                        f"Content:\n{ch}"
+                    )
+                }
+            ]
+            res = call_gemini_json(api_key, api_url, model, _build_sys(idx, total_c), parts)
+            chunk_results.append(res)
+        return merge_study_sheets(chunk_results, subject_hint, topic_hint)
+
+    if progress_cb:
+        progress_cb(1, 1, "বিস্তারিত স্টাডি শিট তৈরি হচ্ছে...")
+
+    parts = [
         {
             "text": (
                 f"Mode: {mode}\n"
                 f"Subject Hint: {subject_hint}\n"
                 f"Topic Hint: {topic_hint or 'Auto'}\n\n"
-                f"Content:\n{raw_text or 'See attached file.'}"
+                f"Content:\n{combined_source or 'See attached file.'}"
             )
         }
     ]
-
-    if uploaded_file is not None:
+    if attach_binary_file and uploaded_file is not None:
         file_bytes = uploaded_file.getvalue()
         b64 = base64.b64encode(file_bytes).decode("utf-8")
         mime = uploaded_file.type or "application/octet-stream"
         parts.append({"inlineData": {"mimeType": mime, "data": b64}})
 
-    return call_gemini_json(api_key, api_url, model, system_instruction, parts)
+    return call_gemini_json(api_key, api_url, model, _build_sys(1, 1), parts)
 
 
 def refine_study_sheet(
@@ -523,6 +1169,9 @@ def refine_study_sheet(
 ) -> Dict[str, Any]:
     system_instruction = f"""You are an expert BCS mentor. The user wants to update/expand an existing study sheet JSON according to their exact instruction while keeping all existing valid facts intact unless asked to change them.
 User's Update Request: "{refine_request}"
+
+{BANGLA_AND_HUMANOID_RULES}
+
 {get_schema_text()}"""
 
     parts = [
@@ -935,8 +1584,15 @@ def main() -> None:
         f"Prili + Written + Problem-Solving + Newspaper Prep + MCQ • Memorized: {idx_data.get('total_pdfs', 0)} PDFs ({idx_data.get('total_exam_hits', 0)} Exam Lines)"
     )
 
-    tab_gen, tab_study, tab_quiz, tab_search, tab_trans = st.tabs(
-        ["✨ তৈরি করুন", "📖 পড়া ও রিভিশন", "🧠 কুইজ ও টেকনিক", "🔍 শিট ও Exam খুঁজুন", "🔄 Translation & Precis"]
+    tab_gen, tab_study, tab_ext, tab_quiz, tab_search, tab_trans = st.tabs(
+        [
+            "✨ তৈরি করুন",
+            "📖 পড়া ও রিভিশন",
+            "📂 File & Name Extractor",
+            "🧠 কুইজ ও টেকনিক",
+            "🔍 শিট ও Exam খুঁজুন",
+            "🔄 Translation & Precis",
+        ]
     )
 
     with tab_gen:
@@ -972,15 +1628,38 @@ def main() -> None:
             height=150,
             placeholder="এখানে নিউজ, বইয়ের অংশ, বা যেকোনো প্রশ্ন পেস্ট করুন...",
         )
-        source_url = st.text_input(
-            "🌐 ওয়েবসাইট / নিউজ আর্টিকেল URL (ঐচ্ছিক — লিংক দিলে পেজ পড়ে নিবে):",
-            placeholder="https://www.thedailystar.net/... বা https://www.prothomalo.com/...",
-        )
+        u_col1, u_col2 = st.columns([4, 1])
+        with u_col1:
+            source_url = st.text_input(
+                "🌐 ওয়েবসাইট / নিউজ আর্টিকেল URL (ঐচ্ছিক — লিংক দিলে পেজ পড়ে নিবে):",
+                placeholder="https://www.thedailystar.net/... বা https://www.prothomalo.com/...",
+            )
+        with u_col2:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button("🌐 নিউজ প্রিভিউ", use_container_width=True):
+                if not source_url.strip():
+                    st.warning("প্রথমে একটি URL দিন।")
+                else:
+                    with st.spinner("URL থেকে নিউজ আনা হচ্ছে..."):
+                        try:
+                            st.session_state.url_fetched_text = fetch_url_text(source_url.strip())
+                            st.success(f"নিউজ পাওয়া গেছে ({len(st.session_state.url_fetched_text)} অক্ষর)!")
+                        except Exception as ex:
+                            st.session_state.url_fetched_text = ""
+                            st.error(f"URL Error: {ex}")
+
+        if st.session_state.url_fetched_text:
+            with st.expander("📰 URL থেকে পাওয়া নিউজ (প্রিভিউ)"):
+                st.text_area("Fetched URL Content", value=st.session_state.url_fetched_text, height=160, key="url_prev_box")
+
         custom_prompt = st.text_input(
             "আপনার বিশেষ নির্দেশনা (ঐচ্ছিক — আপনি ঠিক যেমন চান):",
             placeholder="যেমন: সংবিধানের অনুচ্ছেদগুলো অবশ্যই রাখবে / আরও উদাহরণ দিবে / রিটেন ফোকাস করবে...",
         )
-        uploaded_file = st.file_uploader("ছবি বা PDF আপলোড করুন (ঐচ্ছিক)", type=["pdf", "png", "jpg", "jpeg", "webp"])
+        uploaded_file = st.file_uploader(
+            "PDF, টেক্সট, HTML বা ছবি আপলোড করুন (ঐচ্ছিক)",
+            type=["pdf", "txt", "md", "html", "htm", "png", "jpg", "jpeg", "webp"],
+        )
 
         b1, b2 = st.columns([3, 1])
         with b1:
@@ -994,48 +1673,71 @@ def main() -> None:
             if not api_key.strip():
                 st.error("বাম পাশের মেনু (⚙️) খুলে আপনার Gemini API Key দিন।")
             elif not raw_text.strip() and not source_url.strip() and uploaded_file is None:
-                st.error("টেক্সট, URL, বা একটি PDF/ছবি দিন।")
+                st.error("টেক্সট, URL, বা একটি ফাইল/ছবি দিন।")
             else:
                 combined_custom = " | ".join(x for x in [st.session_state.global_instruction.strip(), custom_prompt.strip()] if x)
-                with st.spinner("Phase 1: ফাইল থেকে সব ম্যাচ খুঁজছে ও Phase 2: AI ফুল শিট তৈরি করছে..."):
-                    try:
-                        url_text = ""
-                        if source_url.strip():
-                            url_text = fetch_url_text(source_url.strip())
-                        full_input_text = "\n\n".join(x for x in [raw_text.strip(), f"[URL Content from {source_url.strip()}]:\n{url_text}" if url_text else ""] if x)
-                        expanded_q = expand_query_with_gemini(api_key.strip(), api_url, model_name, f"{topic_hint} {full_input_text[:600]}")
-                        mem_matches = search_memorized_sheets(expanded_q, idx_data, limit=10000)
-                        res = generate_study_sheet(
-                            api_key.strip(),
-                            api_url,
-                            model_name,
-                            subject_hint,
-                            topic_hint.strip(),
-                            mode,
-                            detail_level,
-                            lang_pref,
-                            combined_custom,
-                            full_input_text,
-                            uploaded_file,
-                            mem_matches,
-                        )
-                        new_sheet = {
-                            "id": f"sheet_{int(time.time() * 1000)}",
-                            "subject": res.get("subject") if res.get("subject") in SUBJECTS else (subject_hint if subject_hint != "auto" else "অন্যান্য"),
-                            "topic": res.get("topic") or topic_hint.strip() or res.get("title") or "Topic",
-                            "title": res.get("title") or "Study Sheet",
-                            "mastered": False,
-                            "revisions": 0,
-                            "mem_matches": mem_matches,
-                            "data": res,
-                        }
-                        st.session_state.sheets.insert(0, new_sheet)
-                        st.session_state.active_id = new_sheet["id"]
-                        st.session_state.quiz_data = res.get("autoMcqs") or None
-                        st.session_state.quiz_submitted = False
-                        st.success(f"সম্পন্ন! Phase 1-এ {len(mem_matches)}টি ফাইল ম্যাচ ও Phase 2-এ AI ফুল শিট তৈরি হয়েছে। 'পড়া ও রিভিশন' ট্যাবে দেখুন।")
-                    except Exception as e:
-                        st.error(f"Error: {e}")
+                prog_bar = st.progress(0)
+                status_box = st.empty()
+                try:
+                    url_text = ""
+                    if source_url.strip():
+                        status_box.info("🌐 URL থেকে নিউজ পড়া হচ্ছে...")
+                        url_text = fetch_url_text(source_url.strip())
+                        st.session_state.url_fetched_text = url_text
+                    full_input_text = "\n\n".join(
+                        x for x in [raw_text.strip(), f"[URL Content from {source_url.strip()}]:\n{url_text}" if url_text else ""] if x
+                    )
+                    status_box.info("🔍 সংশ্লিষ্ট ফাইল ও Exam ট্যাগ খোঁজা হচ্ছে...")
+                    prog_bar.progress(10)
+                    extra_kws = expand_query_with_gemini(api_key.strip(), api_url, model_name, f"{topic_hint} {full_input_text[:400]}")
+                    mem_matches = search_memorized_sheets(
+                        f"{topic_hint} {raw_text}".strip() or full_input_text[:200],
+                        idx_data,
+                        extra_terms=extra_kws,
+                        limit=1000,
+                    )
+
+                    def _on_progress(cur: int, total_c: int, msg: str) -> None:
+                        pct = min(95, 15 + int((cur / max(1, total_c)) * 80))
+                        prog_bar.progress(pct)
+                        status_box.info(f"⏳ {msg}")
+
+                    res = generate_study_sheet(
+                        api_key.strip(),
+                        api_url,
+                        model_name,
+                        subject_hint,
+                        topic_hint.strip(),
+                        mode,
+                        detail_level,
+                        lang_pref,
+                        combined_custom,
+                        full_input_text,
+                        uploaded_file,
+                        mem_matches,
+                        progress_cb=_on_progress,
+                    )
+                    prog_bar.progress(100)
+                    status_box.empty()
+                    new_sheet = {
+                        "id": f"sheet_{int(time.time() * 1000)}",
+                        "subject": res.get("subject") if res.get("subject") in SUBJECTS else (subject_hint if subject_hint != "auto" else "অন্যান্য"),
+                        "topic": res.get("topic") or topic_hint.strip() or res.get("title") or "Topic",
+                        "title": res.get("title") or "Study Sheet",
+                        "mastered": False,
+                        "revisions": 0,
+                        "mem_matches": mem_matches,
+                        "data": res,
+                    }
+                    st.session_state.sheets.insert(0, new_sheet)
+                    st.session_state.active_id = new_sheet["id"]
+                    st.session_state.quiz_data = res.get("autoMcqs") or None
+                    st.session_state.quiz_submitted = False
+                    st.success(f"সম্পন্ন! {len(mem_matches)}টি ফাইল ম্যাচসহ বিস্তারিত শিট তৈরি হয়েছে। '📖 পড়া ও রিভিশন' ট্যাবে দেখুন।")
+                except Exception as e:
+                    prog_bar.empty()
+                    status_box.empty()
+                    st.error(f"Error: {e}")
 
     active_sheet = next((s for s in st.session_state.sheets if s["id"] == st.session_state.active_id), None)
 
@@ -1094,6 +1796,222 @@ def main() -> None:
                 mime="text/html",
             )
 
+    with tab_ext:
+        st.subheader("📂 File Extractor & 🏷️ Name Extractor")
+        st.caption("যেকোনো PDF, HTML, TXT, MD, ছবি বা নিউজ URL থেকে সম্পূর্ণ টেক্সট এবং সব ব্যক্তি/লেখক/বই/সংস্থা/স্থান/তারিখের নাম আলাদা করুন।")
+
+        ext_src = st.radio(
+            "উৎস বেছে নিন:",
+            ["ফাইল আপলোড (PDF/TXT/HTML/Image)", "লোকাল ফোল্ডার থেকে ফাইল (d:\\bcs intelligent)", "নিউজ / ওয়েবসাইট URL", "সরাসরি টেক্সট পেস্ট"],
+            horizontal=True,
+        )
+
+        ext_upload = None
+        ext_local_choice = ""
+        ext_url_input = ""
+        ext_paste_input = ""
+
+        if ext_src.startswith("ফাইল আপলোড"):
+            ext_upload = st.file_uploader(
+                "ফাইল দিন (PDF, TXT, MD, HTML, PNG, JPG)",
+                type=["pdf", "txt", "md", "html", "htm", "csv", "json", "png", "jpg", "jpeg", "webp"],
+                key="ext_file_up",
+            )
+        elif ext_src.startswith("লোকাল ফোল্ডার"):
+            local_files = list_workspace_files()
+            if not local_files:
+                st.info("লোকাল ওয়ার্কস্পেস ফোল্ডার পাওয়া যায়নি (Streamlit Cloud-এ থাকলে ফাইল আপলোড ব্যবহার করুন)।")
+            else:
+                lf_filter = st.text_input("ফাইলের নাম খুঁজুন:", placeholder="যেমন: সংবিধান, নজরুল, Crack...", key="lf_filter")
+                filtered_lf = [f for f in local_files if lf_filter.lower() in f.lower()] if lf_filter.strip() else local_files[:150]
+                ext_local_choice = st.selectbox("ফাইল সিলেক্ট করুন:", filtered_lf if filtered_lf else ["কোনো ফাইল মেলেনি"])
+        elif ext_src.startswith("নিউজ"):
+            ext_url_input = st.text_input("URL দিন:", placeholder="https://www.prothomalo.com/...", key="ext_url_in")
+        else:
+            ext_paste_input = st.text_area("টেক্সট পেস্ট করুন:", height=160, key="ext_paste_in")
+
+        ec1, ec2, ec3 = st.columns(3)
+        with ec1:
+            if st.button("📄 File Text Extract করুন", type="primary", use_container_width=True):
+                try:
+                    pages: List[Tuple[int, str]] = []
+                    label = ""
+                    if ext_src.startswith("ফাইল আপলোড"):
+                        if ext_upload is None:
+                            st.warning("প্রথমে একটি ফাইল আপলোড করুন।")
+                        else:
+                            label = ext_upload.name
+                            pages, is_scanned = extract_uploaded_file_pages(ext_upload)
+                            if is_scanned:
+                                if not api_key.strip():
+                                    st.warning("এটি স্ক্যান করা PDF বা ছবি — টেক্সট বের করতে সাইডবারে Gemini API Key দিন।")
+                                else:
+                                    with st.spinner("Gemini Vision দিয়ে ফাইল/ছবি থেকে টেক্সট পড়া হচ্ছে..."):
+                                        b64 = base64.b64encode(ext_upload.getvalue()).decode("utf-8")
+                                        mime = ext_upload.type or "application/octet-stream"
+                                        ocr_res = call_gemini_json(
+                                            api_key.strip(),
+                                            api_url,
+                                            model_name,
+                                            'Extract ALL readable text accurately in original Bangla/English. Return ONLY JSON: {"text": "..."}',
+                                            [{"text": "Extract all text from this file verbatim."}, {"inlineData": {"mimeType": mime, "data": b64}}],
+                                        )
+                                        pages = [(1, ocr_res.get("text", ""))]
+                    elif ext_src.startswith("লোকাল ফোল্ডার") and ext_local_choice and ext_local_choice != "কোনো ফাইল মেলেনি":
+                        label = ext_local_choice
+                        pages = read_local_file_pages(ext_local_choice, max_pages=60)
+                    elif ext_src.startswith("নিউজ"):
+                        if not ext_url_input.strip():
+                            st.warning("একটি URL দিন।")
+                        else:
+                            label = ext_url_input.strip()
+                            with st.spinner("URL থেকে নিউজ আনা হচ্ছে..."):
+                                fetched = fetch_url_text(ext_url_input.strip(), max_chars=50000)
+                                pages = [(1, fetched)]
+                    else:
+                        if not ext_paste_input.strip():
+                            st.warning("টেক্সট পেস্ট করুন।")
+                        else:
+                            label = "Pasted Text"
+                            pages = [(1, ext_paste_input.strip())]
+
+                    if pages:
+                        combined = "\n\n".join(f"--- [Page {p}] ---\n{t}" for p, t in pages if t.strip())
+                        st.session_state.extractor_pages = pages
+                        st.session_state.extractor_text = combined
+                        st.session_state.extractor_source_label = label
+                        st.session_state.extractor_names_regex = extract_names_regex(combined)
+                        st.session_state.extractor_names_ai = None
+                        st.success(f"এক্সট্র্যাক্ট সম্পন্ন! {len(pages)}টি পৃষ্ঠা • {len(combined)} অক্ষর।")
+                except Exception as ex:
+                    st.error(f"Extract Error: {ex}")
+
+        with ec2:
+            if st.button("⚡ Fast Name Extract (API ছাড়াই)", use_container_width=True):
+                target_txt = ext_paste_input.strip() if ext_src.startswith("সরাসরি") and ext_paste_input.strip() else st.session_state.extractor_text
+                if not target_txt.strip():
+                    st.warning("প্রথমে 'File Text Extract করুন' চাপুন অথবা টেক্সট পেস্ট করুন।")
+                else:
+                    st.session_state.extractor_names_regex = extract_names_regex(target_txt)
+                    st.success("ফাস্ট Name Extraction সম্পন্ন!")
+
+        with ec3:
+            if st.button("🧠 AI Deep Name Extractor", use_container_width=True):
+                target_txt = ext_paste_input.strip() if ext_src.startswith("সরাসরি") and ext_paste_input.strip() else st.session_state.extractor_text
+                if not api_key.strip():
+                    st.error("সাইডবারে Gemini API Key দিন।")
+                elif not target_txt.strip() and ext_upload is None:
+                    st.warning("প্রথমে ফাইল/URL এক্সট্র্যাক্ট করুন বা টেক্সট দিন।")
+                else:
+                    with st.spinner("সব ব্যক্তি, বই, সংস্থা, স্থান, আইন ও তারিখ আলাদা করা হচ্ছে..."):
+                        try:
+                            ai_names = extract_names_with_gemini(
+                                api_key.strip(),
+                                api_url,
+                                model_name,
+                                target_txt,
+                                ext_upload if not target_txt.strip() else None,
+                            )
+                            st.session_state.extractor_names_ai = ai_names
+                            st.success("AI Deep Name Extraction সম্পন্ন!")
+                        except Exception as ex:
+                            st.error(f"Name Extractor Error: {ex}")
+
+        if st.session_state.extractor_text:
+            with st.expander(f"📄 Extracted Text ({st.session_state.extractor_source_label} • {len(st.session_state.extractor_pages)} পৃষ্ঠা)", expanded=False):
+                st.text_area("Extracted Content", value=st.session_state.extractor_text, height=240, key="ext_text_preview")
+                dl_c1, dl_c2 = st.columns(2)
+                with dl_c1:
+                    st.download_button(
+                        "⬇️ টেক্সট ডাউনলোড (.txt)",
+                        data=st.session_state.extractor_text,
+                        file_name="extracted_text.txt",
+                        mime="text/plain",
+                        use_container_width=True,
+                    )
+                with dl_c2:
+                    if st.button("🚀 এই সম্পূর্ণ টেক্সট দিয়ে Detailed শিট বানান", type="primary", use_container_width=True):
+                        if not api_key.strip():
+                            st.error("সাইডবারে Gemini API Key দিন।")
+                        else:
+                            prog_ext = st.progress(0)
+                            stat_ext = st.empty()
+                            try:
+                                def _ext_prog(cur: int, tot: int, msg: str) -> None:
+                                    prog_ext.progress(min(95, int((cur / max(1, tot)) * 95)))
+                                    stat_ext.info(f"⏳ {msg}")
+
+                                res = generate_study_sheet(
+                                    api_key.strip(),
+                                    api_url,
+                                    model_name,
+                                    "auto",
+                                    st.session_state.extractor_source_label or "Extracted Topic",
+                                    "full_extract",
+                                    "Deep & Detailed (সব তথ্য)",
+                                    "বাংলা + English Mix (BCS Style)",
+                                    st.session_state.global_instruction.strip(),
+                                    st.session_state.extractor_text,
+                                    None,
+                                    [],
+                                    progress_cb=_ext_prog,
+                                )
+                                prog_ext.progress(100)
+                                stat_ext.empty()
+                                new_sheet = {
+                                    "id": f"sheet_{int(time.time() * 1000)}",
+                                    "subject": res.get("subject") if res.get("subject") in SUBJECTS else "অন্যান্য",
+                                    "topic": res.get("topic") or st.session_state.extractor_source_label or "Extracted",
+                                    "title": res.get("title") or st.session_state.extractor_source_label or "Study Sheet",
+                                    "mastered": False,
+                                    "revisions": 0,
+                                    "mem_matches": [],
+                                    "data": res,
+                                }
+                                st.session_state.sheets.insert(0, new_sheet)
+                                st.session_state.active_id = new_sheet["id"]
+                                st.session_state.quiz_data = res.get("autoMcqs") or None
+                                st.session_state.quiz_submitted = False
+                                st.success("সম্পূর্ণ বিস্তারিত শিট তৈরি হয়েছে! '📖 পড়া ও রিভিশন' ট্যাবে দেখুন।")
+                            except Exception as ex:
+                                prog_ext.empty()
+                                stat_ext.empty()
+                                st.error(f"Error: {ex}")
+
+        if st.session_state.extractor_names_regex:
+            nr = st.session_state.extractor_names_regex
+            with st.expander("⚡ Fast Extracted Names & Dates (Local)", expanded=not bool(st.session_state.extractor_names_ai)):
+                nc1, nc2 = st.columns(2)
+                with nc1:
+                    st.markdown("**👤 বাংলা ব্যক্তি/সংস্থা:** " + (", ".join(f"`{x}`" for x in nr.get("bangla_titles_entities", [])) or "পাওয়া যায়নি"))
+                    st.markdown("**📖 উদ্ধৃত বই/নাম:** " + (", ".join(f"`{x}`" for x in nr.get("quoted_titles", [])) or "পাওয়া যায়নি"))
+                with nc2:
+                    st.markdown("**🔤 English Names/Acronyms:** " + (", ".join(f"`{x}`" for x in nr.get("english_names", [])) or "None"))
+                    st.markdown("**📅 সাল/অনুচ্ছেদ/তারিখ:** " + (", ".join(f"`{x}`" for x in nr.get("dates_and_laws", [])) or "পাওয়া যায়নি"))
+
+        if st.session_state.extractor_names_ai:
+            na = st.session_state.extractor_names_ai
+            st.markdown(f"### 🧠 AI Extracted Names: {na.get('summaryTitle', '')}")
+            cat_specs = [
+                ("persons", "👤 ব্যক্তি / লেখক / চরিত্র", "name", "role"),
+                ("works", "📚 বই / রচনা / পত্রিকা", "title", "meta"),
+                ("organizations", "🏛️ সংস্থা / প্রতিষ্ঠান / জোট", "name", "detail"),
+                ("places", "🌍 স্থান / দেশ / নদী", "name", "detail"),
+                ("lawsAndTreaties", "⚖️ আইন / অনুচ্ছেদ / চুক্তি / পুরস্কার", "name", "detail"),
+                ("datesAndEvents", "📅 গুরুত্বপূর্ণ তারিখ ও ঘটনা", "date", "event"),
+            ]
+            for key_name, heading, k1, k2 in cat_specs:
+                items = na.get(key_name) or []
+                if items:
+                    st.markdown(f"**{heading} ({len(items)})**")
+                    st.table([{"নাম": it.get(k1, ""), "তথ্য / ভূমিকা": it.get(k2, "")} for it in items])
+            st.download_button(
+                "⬇️ Extracted Names ডাউনলোড (.json)",
+                data=json.dumps(na, ensure_ascii=False, indent=2),
+                file_name="extracted_names.json",
+                mime="application/json",
+            )
+
     with tab_quiz:
         if not active_sheet:
             st.info("কুইজ দিতে প্রথমে একটি শিট তৈরি বা সিলেক্ট করুন।")
@@ -1106,7 +2024,11 @@ def main() -> None:
                     else:
                         with st.spinner("প্রশ্ন তৈরি হচ্ছে..."):
                             try:
-                                sys = 'Create 5 fresh BCS-style MCQs based on this study data. Return ONLY JSON: {"questions":[{"q":"...","options":["A","B","C","D"],"answerIndex":0,"explanation":"..."}]}'
+                                sys = (
+                                    "Create 5 fresh BCS-style MCQs based on this study data.\n"
+                                    f"{BANGLA_AND_HUMANOID_RULES}\n"
+                                    'Return ONLY JSON: {"questions":[{"q":"...","options":["A","B","C","D"],"answerIndex":0,"explanation":"..."}]}'
+                                )
                                 q_res = call_gemini_json(api_key.strip(), api_url, model_name, sys, [{"text": json.dumps(active_sheet["data"], ensure_ascii=False)[:6000]}])
                                 st.session_state.quiz_data = q_res.get("questions", [])
                                 st.session_state.quiz_submitted = False
@@ -1119,7 +2041,11 @@ def main() -> None:
                     else:
                         with st.spinner("ছন্দ তৈরি হচ্ছে..."):
                             try:
-                                sys = 'Create 3-5 catchy Bengali mnemonics/tricks for the facts in this data. Return ONLY JSON: {"tricks":["..."]}'
+                                sys = (
+                                    "Create 3-5 catchy Bengali mnemonics/tricks for the facts in this data.\n"
+                                    f"{BANGLA_AND_HUMANOID_RULES}\n"
+                                    'Return ONLY JSON: {"tricks":["..."]}'
+                                )
                                 m_res = call_gemini_json(api_key.strip(), api_url, model_name, sys, [{"text": json.dumps(active_sheet["data"], ensure_ascii=False)[:5000]}])
                                 active_sheet["mnemonics"] = m_res.get("tricks", [])
                             except Exception as e:
@@ -1139,8 +2065,10 @@ def main() -> None:
                 if st.session_state.quiz_submitted:
                     score = 0
                     for idx, q in enumerate(st.session_state.quiz_data):
-                        correct_opt = q["options"][q["answerIndex"]]
-                        if user_answers[idx] == correct_opt:
+                        opts = q.get("options") or []
+                        ans_idx = q.get("answerIndex", 0)
+                        correct_opt = opts[ans_idx] if isinstance(ans_idx, int) and 0 <= ans_idx < len(opts) else (opts[0] if opts else "")
+                        if user_answers[idx] == correct_opt and correct_opt:
                             score += 1
                             st.success(f"{idx + 1}. সঠিক! ({correct_opt}) — {q.get('explanation', '')}")
                         else:
@@ -1161,39 +2089,49 @@ def main() -> None:
                     if not api_key.strip():
                         st.error("সাইডবারে Gemini API Key দিন।")
                     else:
-                        with st.spinner("সবগুলো ম্যাচিং ফাইল ও প্রশ্ন নিয়ে ফুল ডিটেইলস শিট তৈরি হচ্ছে..."):
-                            try:
-                                res = generate_study_sheet(
-                                    api_key.strip(),
-                                    api_url,
-                                    model_name,
-                                    "auto",
-                                    q_search.strip(),
-                                    "auto",
-                                    "Deep & Detailed (সব তথ্য)",
-                                    "বাংলা + English Mix (BCS Style)",
-                                    st.session_state.global_instruction.strip(),
-                                    q_search.strip(),
-                                    None,
-                                    found,
-                                )
-                                new_sheet = {
-                                    "id": f"sheet_{int(time.time() * 1000)}",
-                                    "subject": res.get("subject") if res.get("subject") in SUBJECTS else "অন্যান্য",
-                                    "topic": res.get("topic") or q_search.strip(),
-                                    "title": res.get("title") or q_search.strip(),
-                                    "mastered": False,
-                                    "revisions": 0,
-                                    "mem_matches": found[:40],
-                                    "data": res,
-                                }
-                                st.session_state.sheets.insert(0, new_sheet)
-                                st.session_state.active_id = new_sheet["id"]
-                                st.session_state.quiz_data = res.get("autoMcqs") or None
-                                st.session_state.quiz_submitted = False
-                                st.success("ফুল ডিটেইলস শিট তৈরি হয়ে গেছে! 'পড়া ও রিভিশন' ট্যাবে দেখুন।")
-                            except Exception as e:
-                                st.error(f"Error: {e}")
+                        prog_s = st.progress(0)
+                        stat_s = st.empty()
+                        try:
+                            def _s_prog(cur: int, tot: int, msg: str) -> None:
+                                prog_s.progress(min(95, int((cur / max(1, tot)) * 95)))
+                                stat_s.info(f"⏳ {msg}")
+
+                            res = generate_study_sheet(
+                                api_key.strip(),
+                                api_url,
+                                model_name,
+                                "auto",
+                                q_search.strip(),
+                                "auto",
+                                "Deep & Detailed (সব তথ্য)",
+                                "বাংলা + English Mix (BCS Style)",
+                                st.session_state.global_instruction.strip(),
+                                q_search.strip(),
+                                None,
+                                found,
+                                progress_cb=_s_prog,
+                            )
+                            prog_s.progress(100)
+                            stat_s.empty()
+                            new_sheet = {
+                                "id": f"sheet_{int(time.time() * 1000)}",
+                                "subject": res.get("subject") if res.get("subject") in SUBJECTS else "অন্যান্য",
+                                "topic": res.get("topic") or q_search.strip(),
+                                "title": res.get("title") or q_search.strip(),
+                                "mastered": False,
+                                "revisions": 0,
+                                "mem_matches": found[:200],
+                                "data": res,
+                            }
+                            st.session_state.sheets.insert(0, new_sheet)
+                            st.session_state.active_id = new_sheet["id"]
+                            st.session_state.quiz_data = res.get("autoMcqs") or None
+                            st.session_state.quiz_submitted = False
+                            st.success("ফুল ডিটেইলস শিট তৈরি হয়ে গেছে! '📖 পড়া ও রিভিশন' ট্যাবে দেখুন।")
+                        except Exception as e:
+                            prog_s.empty()
+                            stat_s.empty()
+                            st.error(f"Error: {e}")
 
                 for m in found:
                     tags_str = " ".join(f"`{t}`" for t in m["tags"]) if m["tags"] else "`Sheet Fact`"
@@ -1225,6 +2163,7 @@ def main() -> None:
                     try:
                         sys = f"""You are a senior BCS Written English & Bangla examiner.
 Task: {t_mode}
+{BANGLA_AND_HUMANOID_RULES}
 Analyze the passage and return ONLY valid JSON:
 {{
   "editorialVersion": "High-scoring, natural, idiomatic BCS Written translation (or empty if Precis only)",
