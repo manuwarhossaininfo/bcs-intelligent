@@ -463,6 +463,17 @@ def generate_study_sheet(
             + (f"\n\nFULL SOURCE FILE CONTENT FROM USER'S DISK:\n{full_file_texts}" if full_file_texts else "")
         )
 
+    is_written_mode = mode in ("written", "newspaper_prep", "problem_solve") or any(
+        w in (raw_text + " " + custom_instruction + " " + topic_hint).lower()
+        for w in ("written", "রিটেন", "লিখিত", "essay", "রচনা", "focus writing", "editorial")
+    )
+
+    written_rule = (
+        '4. WRITTEN SECTION REQUIRED: Since this is a Written/Analytical/Editorial request, populate "writtenGuide" (backgroundHistory, hook, bodyPoints with transitions, conclusion) AND "problemAnalysis" (rootCauses, theoryAndLogic, solutionPoints, challenges).'
+        if is_written_mode
+        else '4. PRILI-ONLY MODE (NO HOOK/CONCLUSION): This is a Preliminary (Prili) sheet, NOT a Written essay. Leave "writtenGuide" COMPLETELY EMPTY ({}) — DO NOT generate hook, bodyPoints, or conclusion!'
+    )
+
     system_instruction = f"""You are an expert BCS (Bangladesh Civil Service) mentor & study-sheet designer who makes studying effortless, lively, fast, and deeply detail-oriented.
 
 USER PREFERENCES (HIGHEST PRIORITY — FOLLOW STRICTLY):
@@ -472,15 +483,14 @@ USER PREFERENCES (HIGHEST PRIORITY — FOLLOW STRICTLY):
 {mem_context}
 
 CORE RULES:
-1. EXHAUSTIVE FULL COVERAGE (CRITICAL): Never compress a rich topic or 5-page sheet into 20-25 lines! When 'Deep & Detailed' is selected or MEMORIZED USER SHEETS / FULL SOURCE FILE CONTENT are provided, you MUST extract and include EVERY SINGLE fact, date, work, poem, novel, essay, magazine, title/epithet, quote, character, and past exam question (aim for 50-150+ items across oneliners, entities, and cards when rich source material is available).
-2. IMPORTANT LINES & EXAM INDICATION: Always extract 8-15 highest-yield, must-know lines in "importantLines". Whenever a fact matches the Memorized User Sheets or a past BCS/Job exam, explicitly include the exam tag (e.g. "44th", "৩৬তম", "PSC")!
-3. NEWSPAPER PRE-READ & WRITING PREP: Whenever the user gives a newspaper article/news OR selects "newspaper_prep", populate "newsPrep" (background, coreIssue, keyTerms, dataAndPolicy, editorialVocab).
-4. ENGLISH FOCUS: Whenever the content is English or mode is "english_focus", populate "englishFocus" with "grammarRules" and "vocabulary".
-5. WRITTEN TOPICS: Whenever the user gives a BCS Written/Essay topic or mode is "written", "newspaper_prep", or "problem_solve", populate "writtenGuide" (backgroundHistory, hook, bodyPoints with smooth transitions, conclusion).
-6. PROBLEM-SOLVING & LOGICAL ANALYSIS: Whenever the topic involves a problem, crisis, policy challenge, or mode is "problem_solve" / "newspaper_prep" / "written", populate "problemAnalysis" (rootCauses, theoryAndLogic, solutionPoints, challenges).
-7. COMPLETE PRILI + WRITTEN + MCQ: Always include 5-8 high-yield BCS Preliminary MCQs in "autoMcqs" so Prili + Written + MCQ are 100% complete together.
-8. LIVELY & JOYFUL LEARNING: Include "funBreakdown" with an easy, lively explanation, analogy, or memory hook.
-9. CLASSIFICATION: If subject_hint != "auto", prefer "{subject_hint}".
+1. EXHAUSTIVE PRILI DETAILS (CRITICAL): Never compress a rich topic or 5-page sheet into 20-25 lines! Extract EVERY SINGLE fact, date, work, poem, novel, essay, magazine, title/epithet, quote, character, and past exam question (aim for 50-150+ items across oneliners, entities, and cards).
+2. IMPORTANT LINES & EXAM INDICATION: Always extract 8-15 highest-yield, must-know lines in "importantLines" with exam tags (e.g. "44th", "৩৬তম", "PSC").
+3. NEWSPAPER PRE-READ & WRITING PREP: Whenever the user gives a newspaper article/news OR mode is "newspaper_prep", populate "newsPrep" (background, coreIssue, keyTerms, dataAndPolicy, editorialVocab).
+{written_rule}
+5. ENGLISH FOCUS: Whenever the content is English or mode is "english_focus", populate "englishFocus" with "grammarRules" and "vocabulary".
+6. COMPLETE PRILI + MCQ: Always include 5-10 high-yield BCS Preliminary MCQs in "autoMcqs".
+7. LIVELY & JOYFUL LEARNING: Include "funBreakdown" with an easy, lively explanation, analogy, or memory hook.
+8. CLASSIFICATION: If subject_hint != "auto", prefer "{subject_hint}".
 
 {get_schema_text()}"""
 
@@ -590,20 +600,35 @@ def render_sheet_html(sheet: Dict[str, Any], recall_mode: bool = False, bw: bool
     if sheet.get("mem_matches"):
         all_mm = sheet["mem_matches"]
         mm_html = "".join(
-            f'<li><strong>{esc(m["file"])}</strong> (p.{esc(m["page"])}) '
-            f'{"".join(f"<span class=pill>{esc(t)}</span>" for t in m.get("tags", []))} — {esc(m["line"])}</li>'
+            f'<li>{esc(m["line"])}'
+            f'{"".join(f"<span class=pill>{esc(t)}</span>" for t in m.get("tags", []))}</li>'
             for m in all_mm
         )
         parts.append(
-            f'<div class="news-box" style="background:#fefce8;border-color:#eab308;margin-bottom:12px;">'
-            f'<div class="news-title" style="color:#854d0e;border-color:#fef08a;">📚 Phase 1: আপনার ফাইলগুলো থেকে পাওয়া সব তথ্য ও প্রশ্ন ({len(all_mm)}টি ম্যাচ)</div>'
-            f'<div style="max-height:380px;overflow-y:auto;padding-right:6px;"><ul class="bcs-ul">{mm_html}</ul></div>'
+            f'<div class="news-box" style="background:#fefce8;border:2px solid #eab308;margin-bottom:14px;">'
+            f'<div class="news-title" style="color:#854d0e;border-color:#fef08a;">📚 PHASE 1: আপনার সংগৃহীত তথ্য ও প্রশ্ন ({len(all_mm)}টি লাইন)</div>'
+            f'<div style="max-height:360px;overflow-y:auto;padding-right:6px;"><ul class="bcs-ul">{mm_html}</ul></div>'
             f'</div>'
         )
-        parts.append('<div class="bcs-banner" style="background:#dbeafe;color:#1e3a8a;">🤖 Phase 2: AI দ্বারা সাজানো ফুল শিট + অতিরিক্ত তথ্য ও বিশ্লেষণ</div>')
+    else:
+        parts.append(
+            '<div class="news-box" style="background:#f8fafc;border:1px dashed #94a3b8;margin-bottom:14px;">'
+            '<div class="news-title" style="color:#475569;border-color:#cbd5e1;">📚 PHASE 1: আপনার নিজস্ব ফাইল থেকে ম্যাচ (০টি সরাসরি ম্যাচ)</div>'
+            '</div>'
+        )
+
+    parts.append('<div class="bcs-banner" style="background:#dbeafe;color:#1e3a8a;border:1.5px solid #3b82f6;margin-bottom:12px;">🤖 PHASE 2: AI জেনারেটেড ফুল ডিটেইলস (Prili ও Written আলাদা সেকশনে)</div>')
 
     if d.get("banner"):
         parts.append(f'<div class="bcs-banner">{esc(d["banner"])}</div>')
+
+    # --- SECTION A: PRILI (FULL DETAILS) ---
+    has_prili = any(d.get(k) for k in ("importantLines", "oneliners", "entities", "cards")) or (
+        (d.get("englishFocus") or {}).get("grammarRules") or (d.get("englishFocus") or {}).get("vocabulary")
+    )
+    if has_prili:
+        parts.append('<div style="border:2px solid #16a34a;border-radius:6px;padding:10px 12px;margin-bottom:14px;background:#ffffff;">')
+        parts.append('<div style="background:#dcfce7;color:#14532d;font-weight:700;padding:5px 10px;border-radius:4px;margin-bottom:10px;text-align:center;">📘 SECTION A: PRELIMINARY (PRILI) — FULL DETAILS</div>')
 
     if d.get("importantLines"):
         items_list = []
@@ -611,65 +636,6 @@ def render_sheet_html(sheet: Dict[str, Any], recall_mode: bool = False, bw: bool
             tag_html = f'<span class="pill">{esc(x.get("tag"))}</span>' if x.get("tag") else ""
             items_list.append(f'<li><span class="ans">{esc(x.get("line"))}</span>{tag_html}</li>')
         parts.append(f'<div class="vvi-box"><div class="vvi-title">★ সবচেয়ে গুরুত্বপূর্ণ লাইন (VVI / Must Know)</div><ul class="bcs-ul">{"".join(items_list)}</ul></div>')
-
-    np_data = d.get("newsPrep") or {}
-    if any(np_data.get(k) for k in ("background", "coreIssue", "keyTerms", "dataAndPolicy", "editorialVocab")):
-        parts.append('<div class="news-box"><div class="news-title">📰 নিউজ পড়ার আগে যা জানা দরকার (Pre-Reading & Writing Brief)</div>')
-        if np_data.get("background"):
-            parts.append(f'<div class="news-sub">১. প্রেক্ষাপট ও ইতিহাস (Background):</div><div>{esc(np_data["background"])}</div>')
-        if np_data.get("coreIssue"):
-            parts.append(f'<div class="news-sub">২. মূল ইস্যু ও বিতর্ক (Core Issue):</div><div>{esc(np_data["coreIssue"])}</div>')
-        if np_data.get("keyTerms"):
-            terms_html = "".join(
-                f'<li><strong>{esc(t.get("term"))}:</strong> <span class="ans">{esc(t.get("meaning"))}</span></li>'
-                for t in np_data["keyTerms"]
-            )
-            parts.append(f'<div class="news-sub">৩. কঠিন শব্দ, টার্ম ও সংস্থা:</div><ul class="bcs-ul">{terms_html}</ul>')
-        if np_data.get("dataAndPolicy"):
-            dp_html = "".join(f'<li><span class="ans">{esc(x)}</span></li>' for x in np_data["dataAndPolicy"])
-            parts.append(f'<div class="news-sub">৪. তথ্য-উপাত্ত ও নীতি/সংবিধান সংযোগ:</div><ul class="bcs-ul">{dp_html}</ul>')
-        if np_data.get("editorialVocab"):
-            ev_html = "".join(
-                f'<li><strong>{esc(v.get("word"))}</strong> — <span class="ans">{esc(v.get("meaning"))}</span></li>'
-                for v in np_data["editorialVocab"]
-            )
-            parts.append(f'<div class="news-sub">৫. লেখায় ব্যবহারের জন্য শক্তিশালী শব্দ (Editorial Vocab):</div><ul class="bcs-ul">{ev_html}</ul>')
-        parts.append("</div>")
-
-    pa = d.get("problemAnalysis") or {}
-    if any(pa.get(k) for k in ("rootCauses", "theoryAndLogic", "solutionPoints", "challenges")):
-        parts.append('<div class="news-box" style="background:#faf5ff;border-color:#a855f7;"><div class="news-title" style="color:#6b21a8;border-color:#e9d5ff;">🧩 Problem-Solving &amp; Logical Analysis (Theory + Solution)</div>')
-        if pa.get("rootCauses"):
-            rc = "".join(f'<li><span class="ans">{esc(x)}</span></li>' for x in pa["rootCauses"])
-            parts.append(f'<div class="news-sub" style="color:#581c87;">১. মূল কারণ (Root Causes):</div><ul class="bcs-ul">{rc}</ul>')
-        if pa.get("theoryAndLogic"):
-            tl = "".join(f'<li><strong>{esc(t.get("theory"))}:</strong> <span class="ans">{esc(t.get("application"))}</span></li>' for t in pa["theoryAndLogic"])
-            parts.append(f'<div class="news-sub" style="color:#581c87;">২. থিওরি ও লজিক্যাল ফ্রেমওয়ার্ক (Theory &amp; Logic):</div><ul class="bcs-ul">{tl}</ul>')
-        if pa.get("solutionPoints"):
-            sp = "".join(f'<li><span class="pill" style="background:#7e22ce;margin-left:0;margin-right:4px;">{esc(s.get("horizon"))}</span> <span class="ans">{esc(s.get("point"))}</span></li>' for s in pa["solutionPoints"])
-            parts.append(f'<div class="news-sub" style="color:#581c87;">৩. পয়েন্ট-বাই-পয়েন্ট সমাধান (Actionable Solutions):</div><ul class="bcs-ul">{sp}</ul>')
-        if pa.get("challenges"):
-            ch = "".join(f'<li>{esc(x)}</li>' for x in pa["challenges"])
-            parts.append(f'<div class="news-sub" style="color:#581c87;">৪. চ্যালেঞ্জ ও উত্তরণের উপায়:</div><ul class="bcs-ul">{ch}</ul>')
-        parts.append("</div>")
-
-    wg = d.get("writtenGuide") or {}
-    if any(wg.get(k) for k in ("backgroundHistory", "hook", "bodyPoints", "conclusion")):
-        parts.append('<div class="written-box">')
-        if wg.get("backgroundHistory"):
-            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#0f766e;">Background / History</span><div>{esc(wg["backgroundHistory"])}</div></div>')
-        if wg.get("hook"):
-            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#7c3aed;">Attractive Hook</span><div>{esc(wg["hook"])}</div></div>')
-        if wg.get("bodyPoints"):
-            bp_html = "".join(
-                f'<li><span class="pill" style="background:#1d4ed8;margin-left:0;margin-right:4px;">{esc(b.get("transition"))}</span>'
-                f'<strong>{esc(b.get("heading"))}:</strong> {esc(b.get("content"))}</li>'
-                for b in wg["bodyPoints"]
-            )
-            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#1d4ed8;">Body &amp; Smooth Transitions</span><ul class="bcs-ul">{bp_html}</ul></div>')
-        if wg.get("conclusion"):
-            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#b91c1c;">Strong Conclusion</span><div>{esc(wg["conclusion"])}</div></div>')
-        parts.append("</div>")
 
     if d.get("oneliners"):
         ol_list = []
@@ -731,6 +697,81 @@ def render_sheet_html(sheet: Dict[str, Any], recall_mode: bool = False, bw: bool
             )
             parts.append(f'<table class="bcs-table"><thead><tr><th>Word</th><th>Meaning</th><th>Syn/Ant</th><th>Example</th></tr></thead><tbody>{vr}</tbody></table>')
         parts.append("</div></div>")
+
+    if has_prili:
+        parts.append("</div>")
+
+    # --- SECTION B: WRITTEN (ONLY WHEN WRITTEN / ANALYTICAL / NEWS PREP) ---
+    np_data = d.get("newsPrep") or {}
+    pa = d.get("problemAnalysis") or {}
+    wg = d.get("writtenGuide") or {}
+    has_written = (
+        any(np_data.get(k) for k in ("background", "coreIssue", "keyTerms", "dataAndPolicy", "editorialVocab"))
+        or any(pa.get(k) for k in ("rootCauses", "theoryAndLogic", "solutionPoints", "challenges"))
+        or any(wg.get(k) for k in ("backgroundHistory", "hook", "bodyPoints", "conclusion"))
+    )
+    if has_written:
+        parts.append('<div style="border:2px solid #7c3aed;border-radius:6px;padding:10px 12px;margin-bottom:14px;background:#ffffff;">')
+        parts.append('<div style="background:#ede9fe;color:#4c1d95;font-weight:700;padding:5px 10px;border-radius:4px;margin-bottom:10px;text-align:center;">✍️ SECTION B: WRITTEN &amp; ANALYTICAL (রিটেন প্রস্তুতি)</div>')
+
+    if any(np_data.get(k) for k in ("background", "coreIssue", "keyTerms", "dataAndPolicy", "editorialVocab")):
+        parts.append('<div class="news-box"><div class="news-title">📰 নিউজ পড়ার আগে যা জানা দরকার (Pre-Reading & Writing Brief)</div>')
+        if np_data.get("background"):
+            parts.append(f'<div class="news-sub">১. প্রেক্ষাপট ও ইতিহাস (Background):</div><div>{esc(np_data["background"])}</div>')
+        if np_data.get("coreIssue"):
+            parts.append(f'<div class="news-sub">২. মূল ইস্যু ও বিতর্ক (Core Issue):</div><div>{esc(np_data["coreIssue"])}</div>')
+        if np_data.get("keyTerms"):
+            terms_html = "".join(
+                f'<li><strong>{esc(t.get("term"))}:</strong> <span class="ans">{esc(t.get("meaning"))}</span></li>'
+                for t in np_data["keyTerms"]
+            )
+            parts.append(f'<div class="news-sub">৩. কঠিন শব্দ, টার্ম ও সংস্থা:</div><ul class="bcs-ul">{terms_html}</ul>')
+        if np_data.get("dataAndPolicy"):
+            dp_html = "".join(f'<li><span class="ans">{esc(x)}</span></li>' for x in np_data["dataAndPolicy"])
+            parts.append(f'<div class="news-sub">৪. তথ্য-উপাত্ত ও নীতি/সংবিধান সংযোগ:</div><ul class="bcs-ul">{dp_html}</ul>')
+        if np_data.get("editorialVocab"):
+            ev_html = "".join(
+                f'<li><strong>{esc(v.get("word"))}</strong> — <span class="ans">{esc(v.get("meaning"))}</span></li>'
+                for v in np_data["editorialVocab"]
+            )
+            parts.append(f'<div class="news-sub">৫. লেখায় ব্যবহারের জন্য শক্তিশালী শব্দ (Editorial Vocab):</div><ul class="bcs-ul">{ev_html}</ul>')
+        parts.append("</div>")
+
+    if any(pa.get(k) for k in ("rootCauses", "theoryAndLogic", "solutionPoints", "challenges")):
+        parts.append('<div class="news-box" style="background:#faf5ff;border-color:#a855f7;"><div class="news-title" style="color:#6b21a8;border-color:#e9d5ff;">🧩 Problem-Solving &amp; Logical Analysis (Theory + Solution)</div>')
+        if pa.get("rootCauses"):
+            rc = "".join(f'<li><span class="ans">{esc(x)}</span></li>' for x in pa["rootCauses"])
+            parts.append(f'<div class="news-sub" style="color:#581c87;">১. মূল কারণ (Root Causes):</div><ul class="bcs-ul">{rc}</ul>')
+        if pa.get("theoryAndLogic"):
+            tl = "".join(f'<li><strong>{esc(t.get("theory"))}:</strong> <span class="ans">{esc(t.get("application"))}</span></li>' for t in pa["theoryAndLogic"])
+            parts.append(f'<div class="news-sub" style="color:#581c87;">২. থিওরি ও লজিক্যাল ফ্রেমওয়ার্ক (Theory &amp; Logic):</div><ul class="bcs-ul">{tl}</ul>')
+        if pa.get("solutionPoints"):
+            sp = "".join(f'<li><span class="pill" style="background:#7e22ce;margin-left:0;margin-right:4px;">{esc(s.get("horizon"))}</span> <span class="ans">{esc(s.get("point"))}</span></li>' for s in pa["solutionPoints"])
+            parts.append(f'<div class="news-sub" style="color:#581c87;">৩. পয়েন্ট-বাই-পয়েন্ট সমাধান (Actionable Solutions):</div><ul class="bcs-ul">{sp}</ul>')
+        if pa.get("challenges"):
+            ch = "".join(f'<li>{esc(x)}</li>' for x in pa["challenges"])
+            parts.append(f'<div class="news-sub" style="color:#581c87;">৪. চ্যালেঞ্জ ও উত্তরণের উপায়:</div><ul class="bcs-ul">{ch}</ul>')
+        parts.append("</div>")
+
+    if any(wg.get(k) for k in ("backgroundHistory", "hook", "bodyPoints", "conclusion")):
+        parts.append('<div class="written-box">')
+        if wg.get("backgroundHistory"):
+            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#0f766e;">Background / History</span><div>{esc(wg["backgroundHistory"])}</div></div>')
+        if wg.get("hook"):
+            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#7c3aed;">Attractive Hook</span><div>{esc(wg["hook"])}</div></div>')
+        if wg.get("bodyPoints"):
+            bp_html = "".join(
+                f'<li><span class="pill" style="background:#1d4ed8;margin-left:0;margin-right:4px;">{esc(b.get("transition"))}</span>'
+                f'<strong>{esc(b.get("heading"))}:</strong> {esc(b.get("content"))}</li>'
+                for b in wg["bodyPoints"]
+            )
+            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#1d4ed8;">Body &amp; Smooth Transitions</span><ul class="bcs-ul">{bp_html}</ul></div>')
+        if wg.get("conclusion"):
+            parts.append(f'<div class="written-blk"><span class="w-badge" style="background:#b91c1c;">Strong Conclusion</span><div>{esc(wg["conclusion"])}</div></div>')
+        parts.append("</div>")
+
+    if has_written:
+        parts.append("</div>")
 
     if d.get("funBreakdown"):
         parts.append(f'<div class="fun-box"><strong>সহজ ও প্রাণবন্ত ব্যাখ্যা:</strong> {esc(d["funBreakdown"])}</div>')
