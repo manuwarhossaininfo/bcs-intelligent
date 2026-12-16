@@ -198,17 +198,74 @@ def init_state() -> None:
         "quiz_submitted": False,
         "recall_mode": False,
         "global_instruction": "",
+        "gist_id": get_secret("GITHUB_GIST_ID"),
+        "translation_result": None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
 
 
-def get_secret_api_key() -> str:
+def get_secret(key: str) -> str:
     try:
-        return st.secrets.get("GEMINI_API_KEY", "")
+        return st.secrets.get(key, "")
     except Exception:
         return ""
+
+
+def sync_save_gist(token: str, gist_id: str, sheets_data: List[Dict[str, Any]], global_inst: str) -> Tuple[bool, str, str]:
+    """Save sheets & settings to a private GitHub Gist. Returns (ok, gist_id, message)."""
+    if not token.strip():
+        return False, gist_id, "GitHub Token দিন।"
+    payload_content = json.dumps(
+        {"sheets": sheets_data, "global_instruction": global_inst, "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")},
+        ensure_ascii=False,
+        indent=2,
+    )
+    headers = {
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/vnd.github+json",
+    }
+    body = {
+        "description": "BCS Smart Sheet Pro — Cloud Backup",
+        "public": False,
+        "files": {"bcs_smart_sheets_sync.json": {"content": payload_content}},
+    }
+    session = get_http_session()
+    try:
+        if gist_id.strip():
+            resp = session.patch(f"https://api.github.com/gists/{gist_id.strip()}", headers=headers, json=body, timeout=25)
+        else:
+            resp = session.post("https://api.github.com/gists", headers=headers, json=body, timeout=25)
+        data = resp.json()
+        if resp.ok:
+            new_id = data.get("id", gist_id)
+            return True, new_id, f"Cloud-এ সেভ হয়েছে! ({len(sheets_data)}টি শিট)"
+        return False, gist_id, f"GitHub Error: {data.get('message', resp.status_code)}"
+    except Exception as exc:
+        return False, gist_id, f"Sync Error: {exc}"
+
+
+def sync_load_gist(token: str, gist_id: str) -> Tuple[bool, Dict[str, Any], str]:
+    """Load sheets & settings from a GitHub Gist."""
+    if not token.strip() or not gist_id.strip():
+        return False, {}, "GitHub Token এবং Gist ID দুটোই দিন।"
+    headers = {
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/vnd.github+json",
+    }
+    try:
+        resp = get_http_session().get(f"https://api.github.com/gists/{gist_id.strip()}", headers=headers, timeout=25)
+        data = resp.json()
+        if not resp.ok:
+            return False, {}, f"GitHub Error: {data.get('message', resp.status_code)}"
+        content = data.get("files", {}).get("bcs_smart_sheets_sync.json", {}).get("content", "")
+        if not content:
+            return False, {}, "Gist-এ কোনো ব্যাকআপ ফাইল পাওয়া যায়নি।"
+        parsed = json.loads(content)
+        return True, parsed, f"Cloud থেকে {len(parsed.get('sheets', []))}টি শিট লোড হয়েছে!"
+    except Exception as exc:
+        return False, {}, f"Load Error: {exc}"
 
 
 def build_endpoint(api_url: str, model: str, api_key: str) -> str:
@@ -748,7 +805,7 @@ def main() -> None:
 
     with st.sidebar:
         st.title("⚙️ সেটিংস ও লাইব্রেরি")
-        api_key = st.text_input("Gemini API Key", value=get_secret_api_key(), type="password", placeholder="AIza...")
+        api_key = st.text_input("Gemini API Key", value=get_secret("GEMINI_API_KEY"), type="password", placeholder="AIza...")
         model_name = st.text_input("Model", value=DEFAULT_MODEL)
         api_url = st.text_input("API Base URL", value=DEFAULT_API_URL)
         if st.button("🔌 Test API Connection", use_container_width=True):
@@ -786,6 +843,32 @@ def main() -> None:
             st.info("এখনো কোনো নোট নেই।")
 
         st.divider()
+        st.subheader("☁️ Cloud Sync (GitHub Gist)")
+        gh_token = st.text_input("GitHub Token (gist)", value=get_secret("GITHUB_TOKEN"), type="password", placeholder="ghp_...")
+        gh_gist_id = st.text_input("Gist ID (ফাঁকা রাখলে নতুন হবে)", value=st.session_state.gist_id)
+        st.session_state.gist_id = gh_gist_id
+        c_s1, c_s2 = st.columns(2)
+        with c_s1:
+            if st.button("☁️ Save", use_container_width=True):
+                ok, new_gid, msg = sync_save_gist(gh_token, gh_gist_id, st.session_state.sheets, st.session_state.global_instruction)
+                if ok:
+                    st.session_state.gist_id = new_gid
+                    st.success(f"{msg}\nGist ID: `{new_gid}`")
+                else:
+                    st.error(msg)
+        with c_s2:
+            if st.button("⬇️ Load", use_container_width=True):
+                ok, parsed, msg = sync_load_gist(gh_token, gh_gist_id)
+                if ok:
+                    st.session_state.sheets = parsed.get("sheets", [])
+                    st.session_state.global_instruction = parsed.get("global_instruction", "")
+                    st.session_state.active_id = st.session_state.sheets[0]["id"] if st.session_state.sheets else None
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+        st.divider()
         if st.session_state.sheets:
             st.download_button(
                 "⬇️ Backup JSON",
@@ -811,7 +894,9 @@ def main() -> None:
         f"Prili + Written + Problem-Solving + Newspaper Prep + MCQ • Memorized: {idx_data.get('total_pdfs', 0)} PDFs ({idx_data.get('total_exam_hits', 0)} Exam Lines)"
     )
 
-    tab_gen, tab_study, tab_quiz, tab_search = st.tabs(["✨ তৈরি করুন", "📖 পড়া ও রিভিশন", "🧠 কুইজ ও টেকনিক", "🔍 শিট ও Exam খুঁজুন"])
+    tab_gen, tab_study, tab_quiz, tab_search, tab_trans = st.tabs(
+        ["✨ তৈরি করুন", "📖 পড়া ও রিভিশন", "🧠 কুইজ ও টেকনিক", "🔍 শিট ও Exam খুঁজুন", "🔄 Translation & Precis"]
+    )
 
     with tab_gen:
         c1, c2 = st.columns(2)
@@ -1072,6 +1157,73 @@ def main() -> None:
                 for m in found:
                     tags_str = " ".join(f"`{t}`" for t in m["tags"]) if m["tags"] else "`Sheet Fact`"
                     st.markdown(f"- **{m['file']}** (Page {m['page']}) • {tags_str}  \n  {m['line']}")
+
+    with tab_trans:
+        st.subheader("🔄 Bangla ↔ English Editorial Translation & Precis Lab")
+        st.caption("BCS Written-এর Translation ও Precis অংশে সর্বোচ্চ নম্বর পাওয়ার জন্য")
+        t_mode = st.selectbox(
+            "মোড বেছে নিন",
+            [
+                "English → বাংলা (Standard BCS Editorial)",
+                "বাংলা → English (Standard Editorial)",
+                "Precis Writing (১/৩ অংশ + ৩টি Title + Word Count)",
+            ],
+        )
+        passage = st.text_area(
+            "অনুবাদ বা Precis করার জন্য প্যাসেজ দিন:",
+            height=170,
+            placeholder="যেকোনো পত্রিকার সম্পাদকীয় বা BCS Written প্যাসেজ পেস্ট করুন...",
+        )
+        if st.button("✨ অনুবাদ / Precis তৈরি করুন", type="primary", use_container_width=True):
+            if not api_key.strip():
+                st.error("সাইডবারে Gemini API Key দিন।")
+            elif not passage.strip():
+                st.warning("একটি প্যাসেজ দিন।")
+            else:
+                with st.spinner("Editorial Translation & Precis তৈরি হচ্ছে..."):
+                    try:
+                        sys = f"""You are a senior BCS Written English & Bangla examiner.
+Task: {t_mode}
+Analyze the passage and return ONLY valid JSON:
+{{
+  "editorialVersion": "High-scoring, natural, idiomatic BCS Written translation (or empty if Precis only)",
+  "literalVersion": "Simple/accurate translation for clear understanding",
+  "sentenceBreakdown": [
+    {{"source": "Original sentence", "translated": "Best translation", "vocabNote": "Key phrase/idiom/grammar tip"}}
+  ],
+  "precis": {{
+    "titles": ["Title 1", "Title 2", "Title 3"],
+    "summary": "1/3rd length crisp precis in formal tone",
+    "originalWords": 0,
+    "precisWords": 0
+  }}
+}}"""
+                        t_res = call_gemini_json(api_key.strip(), api_url, model_name, sys, [{"text": passage.strip()}])
+                        st.session_state.translation_result = t_res
+                    except Exception as e:
+                        st.error(f"Translation Error: {e}")
+
+        tr = st.session_state.translation_result
+        if tr:
+            if tr.get("editorialVersion"):
+                st.success(f"**🏆 Standard Editorial Translation (BCS Written):**\n\n{tr['editorialVersion']}")
+            if tr.get("literalVersion"):
+                st.info(f"**📘 সহজ / Literal Translation:**\n\n{tr['literalVersion']}")
+            if tr.get("precis") and tr["precis"].get("summary"):
+                pr = tr["precis"]
+                st.warning(
+                    f"**✂️ Precis (Titles: {', '.join(pr.get('titles', []))})**\n\n"
+                    f"{pr.get('summary')}\n\n"
+                    f"*Word count: {pr.get('precisWords', '-')} / {pr.get('originalWords', '-')}*"
+                )
+            if tr.get("sentenceBreakdown"):
+                with st.expander("🔍 Sentence-by-Sentence Breakdown & Vocabulary"):
+                    for idx, sb in enumerate(tr["sentenceBreakdown"], 1):
+                        st.markdown(
+                            f"**{idx}.** {sb.get('source', '')}  \n"
+                            f"➔ **{sb.get('translated', '')}**  \n"
+                            f"*Tip:* `{sb.get('vocabNote', '')}`"
+                        )
 
 
 if __name__ == "__main__":
