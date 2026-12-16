@@ -357,19 +357,85 @@ def build_endpoint(api_url: str, model: str, api_key: str) -> str:
     return endpoint
 
 
+def _repair_and_parse_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Try multiple safe strategies to parse slightly malformed/truncated Gemini JSON."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    # 1. Direct strict / non-strict parse
+    for strict_flag in (True, False):
+        try:
+            obj = json.loads(cleaned, strict=strict_flag)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+
+    # 2. Extract outermost {...} and fix trailing commas
+    m = re.search(r"\{.*", cleaned, flags=re.S)
+    if not m:
+        return None
+    frag = m.group(0)
+    last_brace = frag.rfind("}")
+    if last_brace != -1:
+        cand = re.sub(r",\s*([}\]])", r"\1", frag[: last_brace + 1])
+        try:
+            obj = json.loads(cand, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+
+    # 3. Handle truncated JSON by closing open string / brackets / braces
+    s = re.sub(r",\s*$", "", frag.strip())
+    in_str = False
+    esc_next = False
+    stack: List[str] = []
+    for ch in s:
+        if esc_next:
+            esc_next = False
+            continue
+        if ch == "\\" and in_str:
+            esc_next = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]" and stack and stack[-1] == ch:
+                stack.pop()
+    if in_str:
+        s += '"'
+    s = re.sub(r",\s*$", "", s)
+    s += "".join(reversed(stack))
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    try:
+        obj = json.loads(s, strict=False)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    return None
+
+
 def call_gemini_json(
     api_key: str,
     api_url: str,
     model: str,
     system_instruction: str,
     parts: List[Dict[str, Any]],
+    _retry_on_bad_json: bool = True,
 ) -> Dict[str, Any]:
     endpoint = build_endpoint(api_url, model, api_key)
     payload = {
         "systemInstruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
-            "temperature": 0.35,
+            "temperature": 0.3,
             "maxOutputTokens": 32768,
             "responseMimeType": "application/json",
         },
@@ -398,18 +464,42 @@ def call_gemini_json(
         reason = cand.get("finishReason", "UNKNOWN")
         raise RuntimeError(f"Gemini কোনো উত্তর দেয়নি (Reason: {reason})।")
 
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        m = re.search(r"\{.*\}", cleaned, flags=re.S)
-        if m:
-            candidate_json = re.sub(r",\s*([}\]])", r"\1", m.group(0))
-            return json.loads(candidate_json)
-        raise RuntimeError("Gemini থেকে পাওয়া JSON ফরম্যাট সঠিক ছিল না। আবার চেষ্টা করুন।")
+    parsed = _repair_and_parse_json(text)
+    if parsed is not None:
+        return parsed
+
+    # Automatic 1-shot JSON repair via Gemini if local repair failed
+    if _retry_on_bad_json:
+        repair_payload = {
+            "systemInstruction": {
+                "parts": [
+                    {
+                        "text": (
+                            "Fix the syntax of the following malformed JSON (escape any unescaped quotes, "
+                            "fix missing commas/quotes, preserve all Bangla/English content) and return ONLY valid JSON."
+                        )
+                    }
+                ]
+            },
+            "contents": [{"role": "user", "parts": [{"text": text[:40000]}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 32768,
+                "responseMimeType": "application/json",
+            },
+        }
+        r2 = session.post(endpoint, json=repair_payload, timeout=120)
+        if r2.ok:
+            try:
+                d2 = r2.json()
+                t2 = d2.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                p2 = _repair_and_parse_json(t2)
+                if p2 is not None:
+                    return p2
+            except Exception:
+                pass
+
+    raise RuntimeError("Gemini থেকে পাওয়া JSON ফরম্যাট ঠিক করা যায়নি। আবার চেষ্টা করুন।")
 
 
 def get_schema_text() -> str:
